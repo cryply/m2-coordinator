@@ -15,6 +15,7 @@ pub struct New<'a> {
     pub received_at: i64,
     pub bytes: usize,
     pub sha256: &'a str,
+    pub digest: &'a str,
     pub complete: bool,
     pub assigned: &'a str,
 }
@@ -25,11 +26,12 @@ pub struct Found {
     pub shard: u32,
     pub bytes: i64,
     pub sha256: String,
+    pub digest: String,
     pub complete: u8,
     pub verdict: String,
 }
 
-/// Another participant's complete result for the same shard with the same hash.
+/// Another participant's complete result for the same shard with the same digest.
 #[derive(Deserialize)]
 pub struct Twin {
     pub id: i64,
@@ -44,6 +46,7 @@ pub struct Listed {
     pub received_at: i64,
     pub bytes: i64,
     pub sha256: String,
+    pub digest: String,
     pub complete: u8,
     pub assigned: String,
     pub verdict: String,
@@ -56,13 +59,14 @@ pub fn insert(db: &impl Db, new: &New) -> Result<i64> {
         id: i64,
     }
     let row: Option<Id> = db.first(
-        "INSERT INTO result (lease_id, received_at, bytes, sha256, complete, assigned)
-         VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+        "INSERT INTO result (lease_id, received_at, bytes, sha256, digest, complete, assigned)
+         VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
         vec![
             new.lease_id.into(),
             new.received_at.into(),
             (new.bytes as i64).into(),
             new.sha256.into(),
+            new.digest.into(),
             i64::from(new.complete).into(),
             new.assigned.into(),
         ],
@@ -114,7 +118,8 @@ pub fn delete_all(db: &impl Db, campaign_id: i64) -> Result<()> {
 pub fn find(db: &impl Db, id: i64) -> Result<Option<Found>> {
     db.first(
         "SELECT l.campaign_id AS campaign_id, l.shard AS shard, r.bytes AS bytes,
-                r.sha256 AS sha256, r.complete AS complete, r.verdict AS verdict
+                r.sha256 AS sha256, r.digest AS digest, r.complete AS complete,
+                r.verdict AS verdict
          FROM result r JOIN lease l ON l.id = r.lease_id WHERE r.id = ?",
         vec![id.into()],
     )
@@ -131,18 +136,18 @@ pub fn twins(
     db: &impl Db,
     campaign_id: i64,
     shard: u32,
-    sha256: &str,
+    digest: &str,
     participant_id: i64,
 ) -> Result<Vec<Twin>> {
     db.rows(
         "SELECT r.id AS id, r.verdict AS verdict
          FROM result r JOIN lease l ON l.id = r.lease_id
-         WHERE l.campaign_id = ? AND l.shard = ? AND r.sha256 = ? AND r.complete = 1
+         WHERE l.campaign_id = ? AND l.shard = ? AND r.digest = ? AND r.complete = 1
            AND r.verdict != 'rejected' AND l.participant_id != ?",
         vec![
             campaign_id.into(),
             i64::from(shard).into(),
-            sha256.into(),
+            digest.into(),
             participant_id.into(),
         ],
     )
@@ -154,7 +159,7 @@ pub fn list(db: &impl Db, campaign_id: i64, verdict: Option<&str>) -> Result<Vec
     db.rows(
         "SELECT r.id AS result_id, l.shard AS shard, p.nickname AS nickname,
                 r.received_at AS received_at, r.bytes AS bytes, r.sha256 AS sha256,
-                r.complete AS complete, r.assigned AS assigned, r.verdict AS verdict
+                r.digest AS digest, r.complete AS complete, r.assigned AS assigned, r.verdict AS verdict
          FROM result r JOIN lease l ON l.id = r.lease_id
               JOIN participant p ON p.id = l.participant_id
          WHERE l.campaign_id = ? AND (? IS NULL OR r.verdict = ?)

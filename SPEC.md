@@ -1,6 +1,6 @@
 # m2-coordinator: task coordinator for distributed Rapaport M2 runs
 
-Status: draft 2, 2026-12-21. Milestones 1 to 4 are built; decisions taken while
+Status: draft 3, 2026-12-21. Milestones 1 to 4 are built; decisions taken while
 building are folded in below.
 
 ## 1. Purpose
@@ -75,7 +75,7 @@ CREATE TABLE campaign (
   classes TEXT NOT NULL,              -- "" or "13,14,15,16"
   budget INTEGER NOT NULL,
   shards INTEGER NOT NULL,            -- 1..256
-  plan_sha256 TEXT NOT NULL,          -- hash of plan.json made by `m2.py init`
+  plan TEXT NOT NULL,                 -- plan id printed by `m2.py audit` (64 hex)
   notebook TEXT NOT NULL,             -- kaggle slug of the shared notebook
   notebook_version INTEGER NOT NULL,
   lease_seconds INTEGER NOT NULL DEFAULT 50400,   -- 14 h
@@ -107,7 +107,8 @@ CREATE TABLE result (
   lease_id INTEGER NOT NULL UNIQUE,
   received_at INTEGER NOT NULL,
   bytes INTEGER NOT NULL,
-  sha256 TEXT NOT NULL,
+  sha256 TEXT NOT NULL,               -- of the journal file, informational
+  digest TEXT NOT NULL DEFAULT '',    -- claimed: canonical digest, see section 6
   complete INTEGER NOT NULL,          -- claimed by the agent: shard finished
   assigned TEXT NOT NULL,             -- claimed: targets accounted, as decimal string
   verdict TEXT NOT NULL DEFAULT 'pending'  -- pending|accepted|rejected
@@ -139,7 +140,7 @@ Returns `{"error":"nothing_to_do"}` when no shard qualifies.
 Output:
 ```json
 {"lease_id": 123, "campaign": "n17-r1-b151", "size": 17, "classes": "",
- "budget": 151, "shards": 256, "shard": 17, "plan_sha256": "...",
+ "budget": 151, "shards": 256, "shard": 17, "plan": "...",
  "notebook": "owner/rapaport-coset-worker", "notebook_version": 3,
  "expires_at": 1798000000}
 ```
@@ -158,24 +159,46 @@ Input: `{"lease_id": 123}`. Gives the shard back unfinished.
 
 Input:
 ```json
-{"lease_id": 123, "plan_sha256": "...", "complete": true,
- "assigned": "231567890123", "journal_gz_base64": "..."}
+{"lease_id": 123, "plan": "...", "complete": true,
+ "assigned": "231567890123", "digest": "...", "journal_gz_base64": "..."}
 ```
+(`plan_sha256` is still accepted as an older name for `plan`.)
+
 Checks, in this order, all cheap:
 - lease belongs to caller and is `held` or `expired` (late results are welcome);
-- `plan_sha256` equals the campaign's;
+- `plan` equals the campaign's;
+- `digest` is 64 lowercase hex characters; it may be left out only when
+  `complete` is false;
 - decoded size <= 4 MB;
 - gzip header present; the coordinator does NOT decompress or parse it.
 
 Stores the blob (section 7), its SHA-256 and size, marks the lease `submitted`.
 A result with `complete: false` is stored but does not count toward `accepted`;
 the shard goes back to the pool (for other participants).
-Output: `{"result_id": 77, "sha256": "...", "verdict": "pending"}`.
+Output: `{"result_id": 77, "sha256": "...", "digest": "...", "verdict": "pending"}`.
 
-If a second result for the same shard arrives with the same SHA-256 as an
-earlier one from another participant, both get verdict `accepted` at once and
-`shard.accepted` is raised. Different hashes for the same shard: both stay
-`pending` and the shard is flagged in `status`.
+If a second complete result for the same shard arrives with the same `digest`
+as an earlier one from another participant, both get verdict `accepted` at
+once and `shard.accepted` is raised. Different digests for the same shard:
+both stay `pending` and the shard is flagged in `status`.
+
+### The digest
+
+Two runs of the same shard do not produce byte-identical journals: the order
+of rows depends on threads, and masks are cut into ranges differently. What is
+deterministic is the sum per mask of the seven numeric columns (total, joint,
+inverse, archive, local, literal, nodes). The notebook therefore computes a
+canonical digest and passes it in `digest`:
+
+- one line per mask:
+  `mask<TAB>sum_total<TAB>sum_joint<TAB>sum_inverse<TAB>sum_archive<TAB>sum_local<TAB>sum_literal<TAB>sum_nodes`;
+- lines sorted by mask as a number, each ended by LF;
+- `digest` is the SHA-256 of that text, as lowercase hex.
+
+Duplicates are compared by `digest` only. The SHA-256 of the journal file is
+still stored, but takes no part in the comparison. The digest is a claim by
+the participant: the coordinator does not parse the journal, and the operator
+recomputes the digest from the stored journal during verification.
 
 ### status (participant or operator)
 
@@ -221,8 +244,9 @@ No cron needed: every `get_task` first marks leases with `expires_at < now` as
 
 The operator downloads pending results and runs the campaign code's own audit
 (`m2.py audit`) on them in a sandbox, then calls `set_verdict`. The coordinator
-never runs or parses campaign data. Duplicate shards with equal hashes are
-accepted automatically (section 6).
+never runs or parses campaign data. Duplicate shards with equal digests are
+accepted automatically (section 6); for every result the operator checks, the
+digest is recomputed from the journal and compared with the claimed one.
 
 ## 10. Security requirements
 
@@ -261,6 +285,12 @@ accepted automatically (section 6).
 - Resolved: worker size limit is 64 MiB uncompressed on the free plan.
 - Resolved: journals live in the DO SQLite (section 7).
 - Resolved: shards are numbered from 0.
+- Resolved: journals are not byte-identical between runs, so duplicates are
+  compared by the canonical digest (section 6), not by the file hash.
+- Resolved: the campaign's `plan` is the plan id printed by `m2.py audit`,
+  which the participant sees, not the hash of plan.json.
+- Schema changes after the first release are applied as numbered migrations
+  (`src/schema.rs`), tracked in a `meta` table.
 - Should a participant be able to ask for a specific shard (to resume their own
   unfinished one)? Draft says no: shards are small enough to finish in a session.
 - Who else gets the operator role besides Boris.

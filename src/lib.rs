@@ -56,9 +56,7 @@ pub struct Coordinator {
 impl DurableObject for Coordinator {
     fn new(state: State, env: Env) -> Self {
         let sql = state.storage().sql();
-        for table in schema::TABLES {
-            sql.exec(table, None).expect("create table");
-        }
+        schema::migrate(&sql).expect("schema");
         Self {
             sql,
             env,

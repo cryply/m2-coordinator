@@ -49,7 +49,7 @@ pub fn get_task(db: &impl Db, participant_id: i64, arguments: Value, now: i64) -
     Ok(Ok(json!({
         "lease_id": lease_id, "campaign": task.campaign, "size": task.size,
         "classes": task.classes, "budget": task.budget, "shards": task.shards,
-        "shard": task.shard, "plan_sha256": task.plan_sha256, "notebook": task.notebook,
+        "shard": task.shard, "plan": task.plan, "notebook": task.notebook,
         "notebook_version": task.notebook_version, "expires_at": expires_at,
     })))
 }
@@ -91,8 +91,8 @@ pub fn release(db: &impl Db, participant_id: i64, arguments: Value, now: i64) ->
     Ok(Ok(json!({"lease_id": id, "released": true})))
 }
 
-/// Stores a journal for a held or expired lease. Equal hashes from two participants
-/// for the same shard are accepted at once.
+/// Stores a journal for a held or expired lease. Equal digests from two participants
+/// for the same shard are accepted at once; the journal bytes may differ.
 pub fn submit_result(
     db: &impl Db,
     participant_id: i64,
@@ -102,9 +102,11 @@ pub fn submit_result(
     #[derive(Deserialize)]
     struct Args {
         lease_id: i64,
-        plan_sha256: String,
+        #[serde(alias = "plan_sha256")]
+        plan: String,
         complete: bool,
         assigned: String,
+        digest: Option<String>,
         journal_gz_base64: String,
     }
     let Ok(args) = serde_json::from_value::<Args>(arguments) else {
@@ -117,12 +119,19 @@ pub fn submit_result(
     if found.state != "held" && found.state != "expired" {
         return Ok(Err("lease_closed"));
     }
-    if args.plan_sha256 != found.plan_sha256 {
+    if args.plan != found.plan {
         return Ok(Err("plan_mismatch"));
     }
     let digits = args.assigned.chars().all(|c| c.is_ascii_digit());
     if !digits || !(1..=40).contains(&args.assigned.len()) {
         return Ok(Err("invalid_assigned"));
+    }
+    // The digest is the participant's claim about the journal's sums; the operator
+    // recomputes it from the journal. A complete result must carry one.
+    let digest = args.digest.unwrap_or_default();
+    let hex = digest.len() == 64 && digest.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
+    if !hex && (args.complete || !digest.is_empty()) {
+        return Ok(Err("invalid_digest"));
     }
     // Cheap refusal before decoding; the exact size is checked after.
     if args.journal_gz_base64.len() > result::MAX_BYTES.div_ceil(3) * 4 {
@@ -145,6 +154,7 @@ pub fn submit_result(
             received_at: now,
             bytes: journal.len(),
             sha256: &sha256,
+            digest: &digest,
             complete: args.complete,
             assigned: &args.assigned,
         },
@@ -153,7 +163,7 @@ pub fn submit_result(
     lease::set_state(db, args.lease_id, "submitted")?;
 
     let twins = if args.complete {
-        result::twins(db, found.campaign_id, found.shard, &sha256, participant_id)?
+        result::twins(db, found.campaign_id, found.shard, &digest, participant_id)?
     } else {
         Vec::new()
     };
@@ -170,6 +180,6 @@ pub fn submit_result(
         "accepted"
     };
     Ok(Ok(
-        json!({"result_id": result_id, "sha256": sha256, "verdict": verdict}),
+        json!({"result_id": result_id, "sha256": sha256, "digest": digest, "verdict": verdict}),
     ))
 }

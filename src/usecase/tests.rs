@@ -20,7 +20,7 @@ fn setup(shards: u32, duplicate_every: u32) -> Memory {
         &db,
         json!({
             "name": "c", "size": 15, "budget": 100, "shards": shards,
-            "plan_sha256": "0".repeat(64), "notebook": "owner/nb", "notebook_version": 1,
+            "plan": "0".repeat(64), "notebook": "owner/nb", "notebook_version": 1,
             "lease_seconds": 100, "duplicate_every": duplicate_every,
         }),
         T0,
@@ -185,11 +185,27 @@ fn gz(fill: u8, len: usize) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn submit(db: &Memory, who: i64, lease: &Value, journal: &str, complete: bool) -> super::Outcome {
-    let args = json!({
-        "lease_id": lease["lease_id"], "plan_sha256": "0".repeat(64), "complete": complete,
+/// The digest a participant would claim for journals that sum to `sums`.
+fn digest(sums: &str) -> String {
+    token::sha256_hex(sums)
+}
+
+/// Submits a journal; an empty `sums` sends no digest.
+fn submit(
+    db: &Memory,
+    who: i64,
+    lease: &Value,
+    journal: &str,
+    sums: &str,
+    complete: bool,
+) -> super::Outcome {
+    let mut args = json!({
+        "lease_id": lease["lease_id"], "plan": "0".repeat(64), "complete": complete,
         "assigned": "231567890123", "journal_gz_base64": journal,
     });
+    if !sums.is_empty() {
+        args["digest"] = digest(sums).into();
+    }
     agent::submit_result(db, who, args, T0 + 1).unwrap()
 }
 
@@ -207,7 +223,7 @@ fn submit_checks_come_before_storing() {
     let with = |patch: Value| {
         let mut args = json!({
             "lease_id": lease["lease_id"], "plan_sha256": "0".repeat(64), "complete": true,
-            "assigned": "1", "journal_gz_base64": gz(7, 10),
+            "assigned": "1", "journal_gz_base64": gz(7, 10), "digest": digest("s"),
         });
         args.as_object_mut()
             .unwrap()
@@ -220,6 +236,8 @@ fn submit_checks_come_before_storing() {
         try_as(1, json!({"plan_sha256": "1".repeat(64)})),
         Err("plan_mismatch")
     );
+    assert_eq!(try_as(1, json!({"digest": "abc"})), Err("invalid_digest"));
+    assert_eq!(try_as(1, json!({"digest": null})), Err("invalid_digest"));
     assert_eq!(
         try_as(1, json!({"assigned": "12x"})),
         Err("invalid_assigned")
@@ -245,16 +263,21 @@ fn journal_round_trips_in_pieces() {
     let db = setup(1, 0);
     let lease = take(&db, 1, T0).unwrap();
     let journal = gz(9, 2 * 1024 * 1024);
-    let out = submit(&db, 1, &lease, &journal, true).unwrap();
+    let out = submit(&db, 1, &lease, &journal, "s", true).unwrap();
     assert_eq!(out["verdict"], "pending");
+    assert_eq!(out["digest"], digest("s"));
     let got = operator::get_result(&db, json!({"result_id": out["result_id"]}))
         .unwrap()
         .unwrap();
     assert_eq!(got["journal_gz_base64"], journal);
     assert_eq!(got["bytes"], 2 * 1024 * 1024);
     assert_eq!(got["sha256"], out["sha256"]);
+    assert_eq!(got["digest"], digest("s"));
     assert_eq!(counts(&db)["pending"], 1);
-    assert_eq!(submit(&db, 1, &lease, &journal, true), Err("lease_closed"));
+    assert_eq!(
+        submit(&db, 1, &lease, &journal, "s", true),
+        Err("lease_closed")
+    );
 }
 
 #[test]
@@ -262,8 +285,8 @@ fn late_result_is_welcome_but_released_lease_is_closed() {
     let db = setup(2, 0);
     let late = take(&db, 1, T0).unwrap();
     let args = json!({
-        "lease_id": late["lease_id"], "plan_sha256": "0".repeat(64), "complete": true,
-        "assigned": "1", "journal_gz_base64": gz(1, 10),
+        "lease_id": late["lease_id"], "plan": "0".repeat(64), "complete": true,
+        "assigned": "1", "journal_gz_base64": gz(1, 10), "digest": digest("s"),
     });
     agent::submit_result(&db, 1, args, T0 + 500)
         .unwrap()
@@ -272,21 +295,21 @@ fn late_result_is_welcome_but_released_lease_is_closed() {
     agent::release(&db, 2, json!({"lease_id": gone["lease_id"]}), T0 + 500)
         .unwrap()
         .unwrap();
-    assert_eq!(submit(&db, 2, &gone, &gz(1, 10), true), Err("lease_closed"));
+    assert_eq!(
+        submit(&db, 2, &gone, &gz(1, 10), "s", true),
+        Err("lease_closed")
+    );
 }
 
 #[test]
-fn equal_hashes_from_two_participants_are_accepted_at_once() {
+fn equal_digests_are_accepted_at_once_even_if_the_journals_differ() {
     let db = setup(1, 1);
     let (a, b) = (take(&db, 1, T0).unwrap(), take(&db, 2, T0).unwrap());
-    assert_eq!(
-        submit(&db, 1, &a, &gz(3, 10), true).unwrap()["verdict"],
-        "pending"
-    );
-    assert_eq!(
-        submit(&db, 2, &b, &gz(3, 10), true).unwrap()["verdict"],
-        "accepted"
-    );
+    let first = submit(&db, 1, &a, &gz(3, 10), "s", true).unwrap();
+    let second = submit(&db, 2, &b, &gz(4, 10), "s", true).unwrap();
+    assert_ne!(first["sha256"], second["sha256"]);
+    assert_eq!(first["verdict"], "pending");
+    assert_eq!(second["verdict"], "accepted");
     assert_eq!(counts(&db)["accepted"], 1);
     let listed = operator::list_results(&db, json!({"campaign": "c", "verdict": "accepted"}))
         .unwrap()
@@ -295,11 +318,13 @@ fn equal_hashes_from_two_participants_are_accepted_at_once() {
 }
 
 #[test]
-fn different_hashes_are_flagged_and_settled_by_the_operator() {
+fn different_digests_are_flagged_and_settled_by_the_operator() {
     let db = setup(1, 1);
     let (a, b) = (take(&db, 1, T0).unwrap(), take(&db, 2, T0).unwrap());
-    let first = submit(&db, 1, &a, &gz(3, 10), true).unwrap();
-    let second = submit(&db, 2, &b, &gz(4, 10), true).unwrap();
+    // The same bytes, but the participants claim different sums.
+    let first = submit(&db, 1, &a, &gz(3, 10), "s", true).unwrap();
+    let second = submit(&db, 2, &b, &gz(3, 10), "t", true).unwrap();
+    assert_eq!(first["sha256"], second["sha256"]);
     assert_eq!(second["verdict"], "pending");
     assert_eq!(counts(&db)["conflicting"], 1);
     let verdict = |id: &Value, v: &str| {
@@ -320,7 +345,7 @@ fn different_hashes_are_flagged_and_settled_by_the_operator() {
 fn incomplete_result_returns_the_shard_to_others() {
     let db = setup(1, 0);
     let lease = take(&db, 1, T0).unwrap();
-    let out = submit(&db, 1, &lease, &gz(5, 10), false).unwrap();
+    let out = submit(&db, 1, &lease, &gz(5, 10), "", false).unwrap();
     let accept = operator::set_verdict(
         &db,
         json!({"result_id": out["result_id"], "verdict": "accepted"}),
@@ -356,7 +381,7 @@ fn revoking_releases_leases_and_pausing_stops_tasks() {
 fn cleanup_removes_a_closed_campaign_and_then_its_participants() {
     let db = setup(2, 0);
     let lease = take(&db, 1, T0).unwrap();
-    submit(&db, 1, &lease, &gz(2, 10), true).unwrap();
+    submit(&db, 1, &lease, &gz(2, 10), "s", true).unwrap();
     let campaign = |tool: fn(&Memory, Value) -> worker::Result<super::Outcome>| {
         tool(&db, json!({"campaign": "c"})).unwrap()
     };

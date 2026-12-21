@@ -46,14 +46,18 @@ pub fn list(caller: Caller) -> Vec<Value> {
                 "submit_result",
                 "Hand in the gzip journal of a shard as base64. Late results are welcome.",
                 json!({
-                    "lease_id": {"type": "integer"}, "plan_sha256": {"type": "string"},
+                    "lease_id": {"type": "integer"}, "plan": {"type": "string"},
                     "complete": {"type": "boolean"},
                     "assigned": {"type": "string", "description": "Decimal string."},
+                    "digest": {
+                        "type": "string",
+                        "description": "SHA-256 hex of the canonical per-mask sums; required when complete."
+                    },
                     "journal_gz_base64": {"type": "string"},
                 }),
                 &[
                     "lease_id",
-                    "plan_sha256",
+                    "plan",
                     "complete",
                     "assigned",
                     "journal_gz_base64",
@@ -74,7 +78,7 @@ pub fn list(caller: Caller) -> Vec<Value> {
                 json!({
                     "name": {"type": "string"}, "size": {"type": "integer"},
                     "classes": {"type": "string"}, "budget": {"type": "integer"},
-                    "shards": {"type": "integer"}, "plan_sha256": {"type": "string"},
+                    "shards": {"type": "integer"}, "plan": {"type": "string"},
                     "notebook": {"type": "string"}, "notebook_version": {"type": "integer"},
                     "lease_seconds": {"type": "integer"},
                     "duplicate_every": {"type": "integer"},
@@ -84,7 +88,7 @@ pub fn list(caller: Caller) -> Vec<Value> {
                     "size",
                     "budget",
                     "shards",
-                    "plan_sha256",
+                    "plan",
                     "notebook",
                     "notebook_version",
                 ],

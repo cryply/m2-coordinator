@@ -20,7 +20,9 @@ pub struct New {
     pub classes: String,
     pub budget: u32,
     pub shards: u32,
-    pub plan_sha256: String,
+    /// The plan id printed by the campaign code's audit.
+    #[serde(alias = "plan_sha256")]
+    pub plan: String,
     pub notebook: String,
     pub notebook_version: u32,
     #[serde(default = "default_lease_seconds")]
@@ -42,9 +44,9 @@ impl New {
                 .classes
                 .split(',')
                 .all(|c| !c.is_empty() && c.len() <= 3 && c.chars().all(|d| d.is_ascii_digit()));
-        let hash_ok = self.plan_sha256.len() == 64
+        let plan_ok = self.plan.len() == 64
             && self
-                .plan_sha256
+                .plan
                 .chars()
                 .all(|c| matches!(c, '0'..='9' | 'a'..='f'));
         let checks = [
@@ -52,7 +54,7 @@ impl New {
             ("invalid_size", [7, 9, 11, 13, 15, 17].contains(&self.size)),
             ("invalid_classes", classes_ok),
             ("invalid_shards", (1..=256).contains(&self.shards)),
-            ("invalid_plan_sha256", hash_ok),
+            ("invalid_plan", plan_ok),
             (
                 "notebook",
                 (3..=200).contains(&self.notebook.len()) && self.notebook.contains('/'),
@@ -115,7 +117,7 @@ pub fn set_state(db: &impl Db, name: &str, state: &str) -> Result<bool> {
 /// Inserts the campaign row and returns its id.
 pub fn insert(db: &impl Db, new: &New, now: i64) -> Result<i64> {
     let row: Option<Id> = db.first(
-        "INSERT INTO campaign (name, size, classes, budget, shards, plan_sha256, notebook,
+        "INSERT INTO campaign (name, size, classes, budget, shards, plan, notebook,
             notebook_version, lease_seconds, duplicate_every, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         vec![
@@ -124,7 +126,7 @@ pub fn insert(db: &impl Db, new: &New, now: i64) -> Result<i64> {
             new.classes.as_str().into(),
             i64::from(new.budget).into(),
             i64::from(new.shards).into(),
-            new.plan_sha256.as_str().into(),
+            new.plan.as_str().into(),
             new.notebook.as_str().into(),
             i64::from(new.notebook_version).into(),
             i64::from(new.lease_seconds).into(),
@@ -170,7 +172,7 @@ mod tests {
         assert_eq!(c.invalid(), Some("invalid_classes"));
         c.classes = "13,14,15,16".into();
         assert_eq!(c.invalid(), None);
-        c.plan_sha256 = "A".repeat(64);
-        assert_eq!(c.invalid(), Some("invalid_plan_sha256"));
+        c.plan = "A".repeat(64);
+        assert_eq!(c.invalid(), Some("invalid_plan"));
     }
 }

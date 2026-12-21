@@ -1,4 +1,11 @@
 //! Tables of the coordinator, as in SPEC.md sections 5 and 7.
+//!
+//! `TABLES` is the first released layout and never changes; later changes are
+//! `MIGRATIONS`, applied once each, so a database of any age ends up the same.
+
+use crate::db::Db;
+use serde::Deserialize;
+use worker::Result;
 
 pub const TABLES: [&str; 6] = [
     "CREATE TABLE IF NOT EXISTS participant (
@@ -57,3 +64,65 @@ pub const TABLES: [&str; 6] = [
         PRIMARY KEY (result_id, seq)
     )",
 ];
+
+const MIGRATIONS: [&str; 2] = [
+    // What the participant says the journal sums to; duplicates are compared by it.
+    "ALTER TABLE result ADD COLUMN digest TEXT NOT NULL DEFAULT ''",
+    // It holds the plan id printed by the campaign code, not a file hash.
+    "ALTER TABLE campaign RENAME COLUMN plan_sha256 TO plan",
+];
+
+/// Brings the database to the current layout; safe to run on every start.
+pub fn migrate(db: &impl Db) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Done {
+        value: usize,
+    }
+    for table in TABLES {
+        db.run(table, vec![])?;
+    }
+    db.run(
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)",
+        vec![],
+    )?;
+    let done: Option<Done> = db.first("SELECT value FROM meta WHERE key = 'schema'", vec![])?;
+    let done = done.map_or(0, |row| row.value);
+    for (index, change) in MIGRATIONS.iter().enumerate().skip(done) {
+        db.run(change, vec![])?;
+        db.run(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema', ?)",
+            vec![(index as i64 + 1).into()],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::memory::Memory;
+
+    #[derive(Deserialize)]
+    struct Plan {
+        plan: String,
+    }
+
+    #[test]
+    fn first_layout_is_upgraded_once_and_keeps_its_rows() {
+        let db = Memory::bare();
+        for table in TABLES {
+            db.run(table, vec![]).unwrap();
+        }
+        db.run(
+            "INSERT INTO campaign (name, size, classes, budget, shards, plan_sha256, notebook,
+                notebook_version, created_at) VALUES ('old', 15, '', 1, 1, 'abc', 'o/n', 1, 0)",
+            vec![],
+        )
+        .unwrap();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        let row: Option<Plan> = db.first("SELECT plan FROM campaign", vec![]).unwrap();
+        assert_eq!(row.unwrap().plan, "abc");
+        db.run("SELECT digest FROM result", vec![]).unwrap();
+    }
+}

@@ -104,14 +104,35 @@ def journal(text):
     return gzip.compress(text.encode(), mtime=0)
 
 
-def submission(lease, data, complete=True):
-    return {
+def canonical_digest(sums):
+    """The digest duplicates are compared by.
+
+    `sums` maps a mask to its seven per-mask sums (total, joint, inverse,
+    archive, local, literal, nodes). The text is one line per mask,
+    "mask<TAB>total<TAB>...<TAB>nodes<LF>", masks in numeric order; the digest
+    is its SHA-256. Two runs of a shard agree on these sums even when their
+    journals differ byte for byte.
+    """
+    lines = ["\t".join(str(n) for n in (mask,) + tuple(sums[mask])) + "\n" for mask in sorted(sums)]
+    return hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
+def digest_for(shard):
+    """Made-up sums for a shard; the same shard always gives the same digest."""
+    return canonical_digest({mask: [shard * 7 + mask + k for k in range(7)] for mask in (10, 9, 300)})
+
+
+def submission(lease, data, digest=None, complete=True):
+    body = {
         "lease_id": lease["lease_id"],
-        "plan_sha256": PLAN,
+        "plan": PLAN,
         "complete": complete,
         "assigned": "231567890123",
         "journal_gz_base64": base64.b64encode(data).decode(),
     }
+    if digest is not None:
+        body["digest"] = digest
+    return body
 
 
 def counts(operator):
@@ -136,7 +157,7 @@ def run(url, operator):
         "create_campaign",
         {
             "name": CAMPAIGN, "size": 15, "budget": 100, "shards": 16,
-            "plan_sha256": PLAN, "notebook": "owner/dryrun", "notebook_version": 1,
+            "plan": PLAN, "notebook": "owner/dryrun", "notebook_version": 1,
             "lease_seconds": 600, "duplicate_every": 4,
         },
     )
@@ -173,12 +194,15 @@ def run(url, operator):
     check(released.get("released") is True, "release gives a shard back")
 
     over = b"\x1f\x8b" + os.urandom(MAX_JOURNAL - 1)
-    answer = a.tool("submit_result", submission(first, over))
+    answer = a.tool("submit_result", submission(first, over, digest_for(0)))
     refused(answer, "too_large", "journal one byte over 4 MiB is refused")
-    answer = a.tool("submit_result", submission(first, b"plain text"))
+    answer = a.tool("submit_result", submission(first, b"plain text", digest_for(0)))
     refused(answer, "not_gzip", "journal without gzip header is refused")
+    answer = a.tool("submit_result", submission(first, journal("no digest")))
+    refused(answer, "invalid_digest", "complete result without a digest is refused")
     full = b"\x1f\x8b" + os.urandom(MAX_JOURNAL - 2)
-    stored, seconds = a.tool("submit_result", submission(first, full), timed=True)
+    packed = submission(first, full, digest_for(first["shard"]))
+    stored, seconds = a.tool("submit_result", packed, timed=True)
     check(stored.get("verdict") == "pending", "4 MiB journal stored (%.2f s)" % seconds)
     got, seconds = operator.tool("get_result", {"result_id": stored["result_id"]}, timed=True)
     intact = (
@@ -187,14 +211,13 @@ def run(url, operator):
     )
     check(intact, "4 MiB journal read back intact (%.2f s)" % seconds)
 
-    by_a = {first["shard"]: full}
+    by_a = {first["shard"]}
     todo = held[1:4]
     while todo:
         task = todo.pop()
-        data = journal("shard %d" % task["shard"])
-        check("result_id" in a.tool("submit_result", submission(task, data)),
-              "a submits shard %d" % task["shard"])
-        by_a[task["shard"]] = data
+        packed = submission(task, journal("shard %d" % task["shard"]), digest_for(task["shard"]))
+        check("result_id" in a.tool("submit_result", packed), "a submits shard %d" % task["shard"])
+        by_a.add(task["shard"])
         if not todo:
             more = a.tool("get_task", ONLY)
             if "lease_id" in more:
@@ -208,13 +231,17 @@ def run(url, operator):
         task = b.tool("get_task", ONLY)
         if "lease_id" not in task:
             break
+        shard = task["shard"]
+        # b's journal never has a's bytes: rows come out in another order there.
+        other_bytes = journal("shard %d, rows in another order" % shard)
         if conflict is None:
-            conflict = task["shard"]
-            out = b.tool("submit_result", submission(task, journal("something else")))
-            check(out.get("verdict") == "pending", "different journal for shard %d stays pending" % conflict)
+            conflict = shard
+            out = b.tool("submit_result", submission(task, other_bytes, digest_for(shard + 1000)))
+            check(out.get("verdict") == "pending", "different digest for shard %d stays pending" % shard)
         else:
-            out = b.tool("submit_result", submission(task, by_a[task["shard"]]))
-            check(out.get("verdict") == "accepted", "equal journals for shard %d accepted at once" % task["shard"])
+            out = b.tool("submit_result", submission(task, other_bytes, digest_for(shard)))
+            check(out.get("verdict") == "accepted",
+                  "equal digests for shard %d accepted at once, journals differ" % shard)
         seconds_run.append(task["shard"])
     check(len(seconds_run) == 4, "b was given exactly the 4 duplicated shards")
     now = counts(operator)

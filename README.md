@@ -25,14 +25,15 @@ curl -s <url>/mcp -H "Authorization: Bearer <token>" -H 'Content-Type: applicati
 The loop for one shard:
 
 1. `get_task` returns a lease: `lease_id`, the shard number (from 0), the
-   campaign parameters, the notebook slug and version, `plan_sha256` and
+   campaign parameters, the notebook slug and version, the `plan` id and
    `expires_at`. Pass `{"campaign": "<name>"}` to stay inside one campaign;
    without it you get a shard of any active campaign.
 2. Start the shared notebook under your own Kaggle account with that shard.
 3. While it runs, call `heartbeat {"lease_id"}` now and then. A lease lasts
    `lease_seconds` and can be extended up to three such periods in total.
 4. When it is done, call `submit_result` with the gzip journal as base64:
-   `{"lease_id", "plan_sha256", "complete", "assigned", "journal_gz_base64"}`.
+   `{"lease_id", "plan", "complete", "assigned", "digest", "journal_gz_base64"}`.
+   `plan` is the plan id from `get_task`; `digest` is described below.
    Late results are welcome: an expired lease can still be submitted.
 5. If you cannot finish, call `release {"lease_id"}` so someone else can take it.
 
@@ -42,12 +43,29 @@ Rules worth knowing:
 - A journal is at most 4 MB before base64 and must be a gzip file.
 - At most 60 calls per minute per token; beyond that the answer is HTTP 429.
 - `status {"campaign"}` shows shard counts and your own leases, nobody else's.
-- Some shards are computed twice on purpose. If two participants hand in
-  byte-identical journals for the same shard, both are accepted at once.
+- Some shards are computed twice on purpose. If two participants hand in the
+  same digest for the same shard, both results are accepted at once.
 
 Tool errors come back as `{"error": "<code>"}` with `isError: true`, for
 example `nothing_to_do`, `too_many_active`, `not_your_lease`, `lease_not_held`,
-`plan_mismatch`, `too_large`, `not_gzip`.
+`plan_mismatch`, `invalid_digest`, `too_large`, `not_gzip`.
+
+### The digest
+
+Two runs of one shard give journals that differ byte for byte (row order
+depends on threads, masks are cut into ranges differently), but the sums per
+mask are the same. So results are compared by a digest of those sums, which
+the notebook computes and you pass on unchanged:
+
+- one line per mask:
+  `mask<TAB>sum_total<TAB>sum_joint<TAB>sum_inverse<TAB>sum_archive<TAB>sum_local<TAB>sum_literal<TAB>sum_nodes`;
+- lines sorted by mask as a number, each ended by LF;
+- the digest is the SHA-256 of that text, as 64 lowercase hex characters.
+
+A complete result must carry a digest. It is your claim about the journal: the
+service does not open the journal, and the operator recomputes the digest from
+it when verifying. `canonical_digest` in `scripts/dry_run.py` shows the format
+in code.
 
 Progress without a token: `GET <url>/status` (numbers only, cached for a minute).
 
@@ -70,7 +88,8 @@ this repository. Operator tools, all through the same `/mcp` endpoint:
 | `status {"campaign"}` | Shard counts by state |
 
 Verification happens outside the service: download pending results, run the
-campaign code's own audit on them, then call `set_verdict`. A shard with a
+campaign code's own audit on them, recompute each digest from the journal and
+compare it with the claimed one, then call `set_verdict`. A shard with a
 complete result that awaits a verdict is not handed out again; rejecting the
 result frees it.
 
@@ -105,5 +124,5 @@ src/campaign.rs     lease, result
 src/task.rs         view: the next shard for a participant
 src/progress.rs     view: where every shard of a campaign stands
 src/db.rs           the SQL trait shared by the Durable Object and the tests
-src/schema.rs       tables
+src/schema.rs       tables and numbered migrations
 ```

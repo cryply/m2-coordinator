@@ -13,7 +13,7 @@ pub struct Task {
     pub budget: u32,
     pub shards: u32,
     pub shard: u32,
-    pub plan_sha256: String,
+    pub plan: String,
     pub notebook: String,
     pub notebook_version: u32,
     pub lease_seconds: i64,
@@ -25,7 +25,7 @@ pub struct Task {
 const NEXT: &str = "
 SELECT c.id AS campaign_id, c.name AS campaign, c.size AS size, c.classes AS classes,
        c.budget AS budget, c.shards AS shards, s.shard AS shard,
-       c.plan_sha256 AS plan_sha256, c.notebook AS notebook,
+       c.plan AS plan, c.notebook AS notebook,
        c.notebook_version AS notebook_version, c.lease_seconds AS lease_seconds
 FROM shard s JOIN campaign c ON c.id = s.campaign_id
 WHERE c.state = 'active' AND (? IS NULL OR c.name = ?)

@@ -10,6 +10,7 @@ pub struct Shard {
     pub accepted: u32,
     pub live: u32,
     pub pending: u32,
+    /// Distinct digests among the complete results that await a verdict.
     pub hashes: u32,
 }
 
@@ -59,7 +60,7 @@ impl Shards {
                  WHERE l.campaign_id = s.campaign_id AND l.shard = s.shard
                    AND l.state = 'held') AS live,
                 (SELECT count(*) {PENDING}) AS pending,
-                (SELECT count(DISTINCT r.sha256) {PENDING}) AS hashes
+                (SELECT count(DISTINCT r.digest) {PENDING}) AS hashes
              FROM shard s WHERE s.campaign_id = ?"
         );
         Ok(Self(db.rows(&sql, vec![campaign_id.into()])?))

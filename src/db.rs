@@ -36,11 +36,14 @@ pub mod memory {
 
     impl Memory {
         pub fn new() -> Self {
-            let conn = rusqlite::Connection::open_in_memory().unwrap();
-            for table in crate::schema::TABLES {
-                conn.execute(table, []).unwrap();
-            }
-            Self(conn)
+            let db = Self::bare();
+            crate::schema::migrate(&db).unwrap();
+            db
+        }
+
+        /// No tables at all.
+        pub fn bare() -> Self {
+            Self(rusqlite::Connection::open_in_memory().unwrap())
         }
     }
 

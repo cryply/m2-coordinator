@@ -115,7 +115,8 @@ pub fn get_result(db: &impl Db, arguments: Value) -> Result<Outcome> {
     };
     Ok(Ok(json!({
         "result_id": args.result_id, "shard": found.shard, "bytes": found.bytes,
-        "sha256": found.sha256, "complete": found.complete == 1, "verdict": found.verdict,
+        "sha256": found.sha256, "digest": found.digest, "complete": found.complete == 1,
+        "verdict": found.verdict,
         "journal_gz_base64": result::load(db, args.result_id)?,
     })))
 }

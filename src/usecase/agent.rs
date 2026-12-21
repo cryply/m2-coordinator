@@ -1,9 +1,11 @@
-//! Participant tools: take a shard, keep it alive, give it back.
+//! Participant tools: take a shard, keep it alive, give it back, hand in its journal.
 
 use super::Outcome;
 use crate::db::Db;
-use crate::lease;
 use crate::task::Task;
+use crate::{lease, result, shard, token};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::Result;
@@ -87,4 +89,87 @@ pub fn release(db: &impl Db, participant_id: i64, arguments: Value, now: i64) ->
     };
     lease::set_state(db, id, "released")?;
     Ok(Ok(json!({"lease_id": id, "released": true})))
+}
+
+/// Stores a journal for a held or expired lease. Equal hashes from two participants
+/// for the same shard are accepted at once.
+pub fn submit_result(
+    db: &impl Db,
+    participant_id: i64,
+    arguments: Value,
+    now: i64,
+) -> Result<Outcome> {
+    #[derive(Deserialize)]
+    struct Args {
+        lease_id: i64,
+        plan_sha256: String,
+        complete: bool,
+        assigned: String,
+        journal_gz_base64: String,
+    }
+    let Ok(args) = serde_json::from_value::<Args>(arguments) else {
+        return Ok(Err("invalid_arguments"));
+    };
+    lease::sweep(db, now)?;
+    let Some(found) = lease::find(db, args.lease_id, participant_id)? else {
+        return Ok(Err("not_your_lease"));
+    };
+    if found.state != "held" && found.state != "expired" {
+        return Ok(Err("lease_closed"));
+    }
+    if args.plan_sha256 != found.plan_sha256 {
+        return Ok(Err("plan_mismatch"));
+    }
+    let digits = args.assigned.chars().all(|c| c.is_ascii_digit());
+    if !digits || !(1..=40).contains(&args.assigned.len()) {
+        return Ok(Err("invalid_assigned"));
+    }
+    // Cheap refusal before decoding; the exact size is checked after.
+    if args.journal_gz_base64.len() > result::MAX_BYTES.div_ceil(3) * 4 {
+        return Ok(Err("too_large"));
+    }
+    let Ok(journal) = STANDARD.decode(&args.journal_gz_base64) else {
+        return Ok(Err("invalid_base64"));
+    };
+    if journal.len() > result::MAX_BYTES {
+        return Ok(Err("too_large"));
+    }
+    if !journal.starts_with(&[0x1f, 0x8b]) {
+        return Ok(Err("not_gzip"));
+    }
+    let sha256 = token::sha256_hex(&journal);
+    let result_id = result::insert(
+        db,
+        &result::New {
+            lease_id: args.lease_id,
+            received_at: now,
+            bytes: journal.len(),
+            sha256: &sha256,
+            complete: args.complete,
+            assigned: &args.assigned,
+        },
+    )?;
+    result::store(db, result_id, &args.journal_gz_base64)?;
+    lease::set_state(db, args.lease_id, "submitted")?;
+
+    let twins = if args.complete {
+        result::twins(db, found.campaign_id, found.shard, &sha256, participant_id)?
+    } else {
+        Vec::new()
+    };
+    let verdict = if twins.is_empty() {
+        "pending"
+    } else {
+        result::set_verdict(db, result_id, "accepted")?;
+        let mut newly_accepted = 1;
+        for twin in twins.iter().filter(|twin| twin.verdict == "pending") {
+            result::set_verdict(db, twin.id, "accepted")?;
+            newly_accepted += 1;
+        }
+        shard::accept(db, found.campaign_id, found.shard, newly_accepted)?;
+        "accepted"
+    };
+    Ok(Ok(
+        json!({"result_id": result_id, "sha256": sha256, "verdict": verdict}),
+    ))
 }

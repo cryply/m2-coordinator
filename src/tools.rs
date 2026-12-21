@@ -42,6 +42,23 @@ pub fn list(caller: Caller) -> Vec<Value> {
                 lease_id(),
                 &["lease_id"],
             ),
+            tool(
+                "submit_result",
+                "Hand in the gzip journal of a shard as base64. Late results are welcome.",
+                json!({
+                    "lease_id": {"type": "integer"}, "plan_sha256": {"type": "string"},
+                    "complete": {"type": "boolean"},
+                    "assigned": {"type": "string", "description": "Decimal string."},
+                    "journal_gz_base64": {"type": "string"},
+                }),
+                &[
+                    "lease_id",
+                    "plan_sha256",
+                    "complete",
+                    "assigned",
+                    "journal_gz_base64",
+                ],
+            ),
             status,
         ],
         Caller::Operator => vec![

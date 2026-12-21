@@ -3,6 +3,8 @@ mod db;
 mod lease;
 mod participant;
 mod progress;
+mod rate;
+mod result;
 mod rpc;
 mod schema;
 mod shard;
@@ -12,11 +14,16 @@ mod tools;
 mod usecase;
 
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use usecase::{agent, operator, Caller, Outcome};
 use worker::*;
 
 /// Largest accepted request body: a 4 MB journal as base64 plus the JSON around it.
 const MAX_BODY: u64 = 6 * 1024 * 1024;
+
+/// Seconds the public status is served from memory, so that anonymous requests
+/// cannot spend the daily row-read allowance.
+const STATUS_TTL: i64 = 60;
 
 /// MCP revisions this server answers to; the last one is offered to unknown clients.
 const PROTOCOLS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -42,6 +49,8 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 pub struct Coordinator {
     sql: SqlStorage,
     env: Env,
+    limiter: RefCell<rate::Limiter>,
+    public_status: RefCell<Option<(i64, Value)>>,
 }
 
 impl DurableObject for Coordinator {
@@ -50,10 +59,18 @@ impl DurableObject for Coordinator {
         for table in schema::TABLES {
             sql.exec(table, None).expect("create table");
         }
-        Self { sql, env }
+        Self {
+            sql,
+            env,
+            limiter: RefCell::default(),
+            public_status: RefCell::default(),
+        }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
+        if req.path() == "/status" && req.method() == Method::Get {
+            return Response::from_json(&self.public_status()?);
+        }
         if req.path() != "/mcp" {
             return Response::error("not found", 404);
         }
@@ -64,6 +81,9 @@ impl DurableObject for Coordinator {
         let Some(caller) = self.caller(&header)? else {
             return Response::error("unauthorized", 401);
         };
+        if !self.limiter.borrow_mut().allow(caller, now()) {
+            return Response::error("too many requests", 429);
+        }
         let Ok(call) = serde_json::from_str::<rpc::Call>(&req.text().await?) else {
             let reply = rpc::error(&Value::Null, rpc::PARSE_ERROR, "parse error");
             return Response::from_json(&reply);
@@ -87,6 +107,18 @@ impl Coordinator {
         }
         let id = participant::id_by_token(&self.sql, &token::sha256_hex(presented))?;
         Ok(id.map(Caller::Participant))
+    }
+
+    fn public_status(&self) -> Result<Value> {
+        let now = now();
+        if let Some((at, cached)) = self.public_status.borrow().as_ref() {
+            if now - at < STATUS_TTL {
+                return Ok(cached.clone());
+            }
+        }
+        let fresh = usecase::public_status(&self.sql)?;
+        *self.public_status.borrow_mut() = Some((now, fresh.clone()));
+        Ok(fresh)
     }
 
     fn dispatch(&self, caller: Caller, call: rpc::Call) -> Result<Value> {
@@ -130,6 +162,18 @@ impl Coordinator {
             (Caller::Participant(id), "get_task") => agent::get_task(db, id, arguments, now)?,
             (Caller::Participant(id), "heartbeat") => agent::heartbeat(db, id, arguments, now)?,
             (Caller::Participant(id), "release") => agent::release(db, id, arguments, now)?,
+            (Caller::Participant(id), "submit_result") => {
+                agent::submit_result(db, id, arguments, now)?
+            }
+            (Caller::Operator, "revoke_participant") => {
+                operator::revoke_participant(db, arguments)?
+            }
+            (Caller::Operator, "set_campaign_state") => {
+                operator::set_campaign_state(db, arguments)?
+            }
+            (Caller::Operator, "list_results") => operator::list_results(db, arguments)?,
+            (Caller::Operator, "get_result") => operator::get_result(db, arguments)?,
+            (Caller::Operator, "set_verdict") => operator::set_verdict(db, arguments)?,
             _ => return Ok(None),
         }))
     }

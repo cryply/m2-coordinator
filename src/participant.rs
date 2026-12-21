@@ -39,6 +39,15 @@ pub fn insert(db: &impl Db, nickname: &str, token_sha256: &str, now: i64) -> Res
     )
 }
 
+/// Revokes a participant's token and returns the participant id, if the nickname exists.
+pub fn revoke(db: &impl Db, nickname: &str) -> Result<Option<i64>> {
+    let found: Option<Id> = db.first(
+        "UPDATE participant SET revoked = 1 WHERE nickname = ? RETURNING id",
+        vec![nickname.into()],
+    )?;
+    Ok(found.map(|row| row.id))
+}
+
 /// The participant that owns this token hash, unless revoked.
 pub fn id_by_token(db: &impl Db, token_sha256: &str) -> Result<Option<i64>> {
     let found: Option<Id> = db.first(

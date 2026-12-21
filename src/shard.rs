@@ -41,6 +41,18 @@ pub fn create(db: &impl Db, campaign_id: i64, shards: u32, twice: &[u32]) -> Res
     )
 }
 
+/// Counts `by` more accepted results for a shard.
+pub fn accept(db: &impl Db, campaign_id: i64, shard: u32, by: u32) -> Result<()> {
+    db.run(
+        "UPDATE shard SET accepted = accepted + ? WHERE campaign_id = ? AND shard = ?",
+        vec![
+            i64::from(by).into(),
+            campaign_id.into(),
+            i64::from(shard).into(),
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

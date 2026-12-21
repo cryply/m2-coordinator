@@ -1,6 +1,7 @@
 # m2-coordinator: task coordinator for distributed Rapaport M2 runs
 
-Status: draft 1, 2026-12-21. Input for a separate build session.
+Status: draft 2, 2026-12-21. Milestones 1 to 4 are built; decisions taken while
+building are folded in below.
 
 ## 1. Purpose
 
@@ -28,9 +29,11 @@ verifies them offline and publishes results in the Delegate room.
   through it, so two agents can never be handed the same shard at once.
 - No D1 (free plan D1 has daily row limits that fail hard).
 - Journal files: see section 7.
-- Limits to design for (verify current numbers before starting):
-  100,000 requests/day, 10 ms CPU per request, worker size limit on the free
-  plan, 1 s startup, 100 MB request body.
+- Limits checked on 2026-12-21: 100,000 requests/day, 10 ms CPU per request in
+  the Worker (30 s in the Durable Object), worker size 64 MiB uncompressed,
+  1 s startup, 100 MB request body; SQLite in the object: 100,000 rows written
+  and 5 million rows read per day, 5 GB per account. The hello-world build is
+  164 KiB and starts in 2 ms.
 - Fallback if Rust/WASM hits the size limit or tooling problems: same design in
   TypeScript. Data model and wire format below do not change.
 
@@ -122,8 +125,11 @@ All tools return JSON in the MCP `content[0].text` field.
 Input: `{}` or `{"campaign": "<name>"}`.
 
 Picks, inside one DO transaction:
-1. shards of an active campaign where `accepted + live leases < wanted`,
-   excluding shards this participant already holds or already submitted;
+1. shards of an active campaign where
+   `accepted + live leases + complete results awaiting a verdict < wanted`,
+   excluding shards this participant already holds or already submitted
+   (a finished shard is not computed again while its result waits for the
+   operator; a rejected result frees it);
 2. among them the one with the fewest live leases, ties broken at random.
 
 Refuses with `{"error":"too_many_active"}` if the participant already holds 5
@@ -158,12 +164,13 @@ Input:
 Checks, in this order, all cheap:
 - lease belongs to caller and is `held` or `expired` (late results are welcome);
 - `plan_sha256` equals the campaign's;
-- decoded size <= 20 MB;
+- decoded size <= 4 MB;
 - gzip header present; the coordinator does NOT decompress or parse it.
 
 Stores the blob (section 7), its SHA-256 and size, marks the lease `submitted`.
 A result with `complete: false` is stored but does not count toward `accepted`;
-the shard goes back to the pool. Output: `{"result_id": 77, "sha256": "..."}`.
+the shard goes back to the pool (for other participants).
+Output: `{"result_id": 77, "sha256": "...", "verdict": "pending"}`.
 
 If a second result for the same shard arrives with the same SHA-256 as an
 earlier one from another participant, both get verdict `accepted` at once and
@@ -187,19 +194,19 @@ participant.
 - `list_results {"campaign","verdict"}`.
 - `get_result {"result_id"}` -> blob as base64, for offline verification.
 - `set_verdict {"result_id","verdict"}` -> accepted raises `shard.accepted`;
-  rejected returns the shard to the pool.
+  rejected returns the shard to the pool. Only a pending result can be settled,
+  and only a complete one can be accepted.
 
 ## 7. Storing journals
 
 A journal is one `ranges.tsv`, about 1 MB raw per session at 4 shards, far less
-per shard at 256 shards; gzip shrinks it several times. Options, pick in the
-build session after checking current free limits:
+per shard at 256 shards; gzip shrinks it several times.
 
-- A: R2 bucket, key `campaign/shard/result_id.tsv.gz`. Cleanest.
-- B: rows in the DO SQLite as BLOB chunks. No extra product, but watch the
-  per-row and per-object storage limits.
-
-Either way the Worker treats the blob as opaque bytes.
+Decided: the journal stays in the object's SQLite, table
+`result_chunk (result_id, seq, data)`, as the submitted base64 text cut into
+pieces of 1 MiB. No R2, no extra product. The Worker treats the journal as
+opaque bytes: it decodes it only to check the size and the gzip header and to
+hash it.
 
 ## 8. Lease expiry
 
@@ -218,7 +225,9 @@ accepted automatically (section 6).
 - No outbound requests from the Worker at all.
 - Size cap on every request body; reject before reading when Content-Length is
   over the cap.
-- Per-token rate limit kept in the DO: 60 calls per minute.
+- Per-token rate limit kept in the DO: 60 calls per minute, counted in memory
+  (HTTP 429 when passed).
+- The public `GET /status` answer is cached in memory for 60 seconds.
 - Tokens are 32 random bytes, base64url. Stored only as SHA-256.
 - Admin token only as a Worker secret (`wrangler secret put`), never in the
   repository, never in chat.
@@ -245,9 +254,9 @@ accepted automatically (section 6).
 
 ## 13. Open questions
 
-- Worker size limit on the free plan: the docs showed both 3 MB and 64 MiB
-  uncompressed in different places. Check before choosing crates.
-- R2 or DO storage for journals (section 7).
+- Resolved: worker size limit is 64 MiB uncompressed on the free plan.
+- Resolved: journals live in the DO SQLite (section 7).
+- Resolved: shards are numbered from 0.
 - Should a participant be able to ask for a specific shard (to resume their own
   unfinished one)? Draft says no: shards are small enough to finish in a session.
 - Who else gets the operator role besides Boris.

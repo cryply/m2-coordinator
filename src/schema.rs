@@ -1,6 +1,6 @@
-//! Tables of the coordinator, as in SPEC.md section 5.
+//! Tables of the coordinator, as in SPEC.md sections 5 and 7.
 
-pub const TABLES: [&str; 5] = [
+pub const TABLES: [&str; 6] = [
     "CREATE TABLE IF NOT EXISTS participant (
         id INTEGER PRIMARY KEY,
         nickname TEXT NOT NULL UNIQUE,
@@ -48,5 +48,12 @@ pub const TABLES: [&str; 5] = [
         complete INTEGER NOT NULL,
         assigned TEXT NOT NULL,
         verdict TEXT NOT NULL DEFAULT 'pending'
+    )",
+    // The journal as base64 text, cut into pieces that stay far below the row size limit.
+    "CREATE TABLE IF NOT EXISTS result_chunk (
+        result_id INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (result_id, seq)
     )",
 ];

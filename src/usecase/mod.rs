@@ -13,7 +13,7 @@ use worker::Result;
 /// A tool result: JSON on success, an error code otherwise.
 pub type Outcome = std::result::Result<Value, &'static str>;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Caller {
     Operator,
     Participant(i64),
@@ -42,6 +42,20 @@ pub fn status(db: &impl Db, caller: Caller, arguments: Value, now: i64) -> Resul
         "active_participants": lease::active_participants(db, campaign_id)?,
         "my_leases": mine,
     })))
+}
+
+/// Public progress: numbers per open campaign, no nicknames.
+pub fn public_status(db: &impl Db) -> Result<Value> {
+    let mut campaigns = Vec::new();
+    for found in campaign::open(db)? {
+        campaigns.push(json!({
+            "campaign": found.name,
+            "state": found.state,
+            "shards": progress::Shards::load(db, found.id)?.counts(),
+            "active_participants": lease::active_participants(db, found.id)?,
+        }));
+    }
+    Ok(json!({"campaigns": campaigns}))
 }
 
 #[cfg(test)]

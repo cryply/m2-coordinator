@@ -11,9 +11,12 @@ pub fn extended(taken_at: i64, lease_seconds: i64, now: i64) -> i64 {
 
 #[derive(Deserialize)]
 pub struct Lease {
+    pub campaign_id: i64,
+    pub shard: u32,
     pub taken_at: i64,
     pub state: String,
     pub lease_seconds: i64,
+    pub plan_sha256: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -76,7 +79,9 @@ pub fn insert(
 /// The lease with this id, only if it belongs to the participant.
 pub fn find(db: &impl Db, id: i64, participant_id: i64) -> Result<Option<Lease>> {
     db.first(
-        "SELECT l.taken_at AS taken_at, l.state AS state, c.lease_seconds AS lease_seconds
+        "SELECT l.campaign_id AS campaign_id, l.shard AS shard, l.taken_at AS taken_at,
+                l.state AS state, c.lease_seconds AS lease_seconds,
+                c.plan_sha256 AS plan_sha256
          FROM lease l JOIN campaign c ON c.id = l.campaign_id
          WHERE l.id = ? AND l.participant_id = ?",
         vec![id.into(), participant_id.into()],
@@ -94,6 +99,14 @@ pub fn set_state(db: &impl Db, id: i64, state: &str) -> Result<()> {
     db.run(
         "UPDATE lease SET state = ? WHERE id = ?",
         vec![state.into(), id.into()],
+    )
+}
+
+/// Gives back everything a participant still holds.
+pub fn release_all(db: &impl Db, participant_id: i64) -> Result<()> {
+    db.run(
+        "UPDATE lease SET state = 'released' WHERE participant_id = ? AND state = 'held'",
+        vec![participant_id.into()],
     )
 }
 

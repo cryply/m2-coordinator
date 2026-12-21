@@ -1,0 +1,150 @@
+//! Result: a journal submitted for a lease, kept as opaque bytes.
+
+use crate::db::Db;
+use serde::{Deserialize, Serialize};
+use worker::Result;
+
+/// Largest journal accepted, in decoded bytes.
+pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Characters of base64 per stored piece.
+const CHUNK: usize = 1024 * 1024;
+
+pub struct New<'a> {
+    pub lease_id: i64,
+    pub received_at: i64,
+    pub bytes: usize,
+    pub sha256: &'a str,
+    pub complete: bool,
+    pub assigned: &'a str,
+}
+
+#[derive(Deserialize)]
+pub struct Found {
+    pub campaign_id: i64,
+    pub shard: u32,
+    pub bytes: i64,
+    pub sha256: String,
+    pub complete: u8,
+    pub verdict: String,
+}
+
+/// Another participant's complete result for the same shard with the same hash.
+#[derive(Deserialize)]
+pub struct Twin {
+    pub id: i64,
+    pub verdict: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Listed {
+    pub result_id: i64,
+    pub shard: u32,
+    pub nickname: String,
+    pub received_at: i64,
+    pub bytes: i64,
+    pub sha256: String,
+    pub complete: u8,
+    pub assigned: String,
+    pub verdict: String,
+}
+
+/// Inserts the result row and returns its id.
+pub fn insert(db: &impl Db, new: &New) -> Result<i64> {
+    #[derive(Deserialize)]
+    struct Id {
+        id: i64,
+    }
+    let row: Option<Id> = db.first(
+        "INSERT INTO result (lease_id, received_at, bytes, sha256, complete, assigned)
+         VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+        vec![
+            new.lease_id.into(),
+            new.received_at.into(),
+            (new.bytes as i64).into(),
+            new.sha256.into(),
+            i64::from(new.complete).into(),
+            new.assigned.into(),
+        ],
+    )?;
+    row.map(|row| row.id)
+        .ok_or_else(|| "insert returned no id".into())
+}
+
+/// Stores the journal, given as base64 text, in pieces.
+pub fn store(db: &impl Db, result_id: i64, base64: &str) -> Result<()> {
+    for (seq, piece) in base64.as_bytes().chunks(CHUNK).enumerate() {
+        // Base64 is ASCII, so any byte boundary is a character boundary.
+        let piece = String::from_utf8_lossy(piece).into_owned();
+        db.run(
+            "INSERT INTO result_chunk (result_id, seq, data) VALUES (?, ?, ?)",
+            vec![result_id.into(), (seq as i64).into(), piece.into()],
+        )?;
+    }
+    Ok(())
+}
+
+/// The journal as base64 text.
+pub fn load(db: &impl Db, result_id: i64) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Piece {
+        data: String,
+    }
+    let pieces: Vec<Piece> = db.rows(
+        "SELECT data FROM result_chunk WHERE result_id = ? ORDER BY seq",
+        vec![result_id.into()],
+    )?;
+    Ok(pieces.into_iter().map(|piece| piece.data).collect())
+}
+
+pub fn find(db: &impl Db, id: i64) -> Result<Option<Found>> {
+    db.first(
+        "SELECT l.campaign_id AS campaign_id, l.shard AS shard, r.bytes AS bytes,
+                r.sha256 AS sha256, r.complete AS complete, r.verdict AS verdict
+         FROM result r JOIN lease l ON l.id = r.lease_id WHERE r.id = ?",
+        vec![id.into()],
+    )
+}
+
+pub fn set_verdict(db: &impl Db, id: i64, verdict: &str) -> Result<()> {
+    db.run(
+        "UPDATE result SET verdict = ? WHERE id = ?",
+        vec![verdict.into(), id.into()],
+    )
+}
+
+pub fn twins(
+    db: &impl Db,
+    campaign_id: i64,
+    shard: u32,
+    sha256: &str,
+    participant_id: i64,
+) -> Result<Vec<Twin>> {
+    db.rows(
+        "SELECT r.id AS id, r.verdict AS verdict
+         FROM result r JOIN lease l ON l.id = r.lease_id
+         WHERE l.campaign_id = ? AND l.shard = ? AND r.sha256 = ? AND r.complete = 1
+           AND r.verdict != 'rejected' AND l.participant_id != ?",
+        vec![
+            campaign_id.into(),
+            i64::from(shard).into(),
+            sha256.into(),
+            participant_id.into(),
+        ],
+    )
+}
+
+/// Results of a campaign, optionally only those with one verdict.
+pub fn list(db: &impl Db, campaign_id: i64, verdict: Option<&str>) -> Result<Vec<Listed>> {
+    let verdict: crate::db::Arg = verdict.into();
+    db.rows(
+        "SELECT r.id AS result_id, l.shard AS shard, p.nickname AS nickname,
+                r.received_at AS received_at, r.bytes AS bytes, r.sha256 AS sha256,
+                r.complete AS complete, r.assigned AS assigned, r.verdict AS verdict
+         FROM result r JOIN lease l ON l.id = r.lease_id
+              JOIN participant p ON p.id = l.participant_id
+         WHERE l.campaign_id = ? AND (? IS NULL OR r.verdict = ?)
+         ORDER BY l.shard, r.id",
+        vec![campaign_id.into(), verdict.clone(), verdict],
+    )
+}

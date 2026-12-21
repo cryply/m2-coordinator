@@ -77,6 +77,30 @@ pub fn id(db: &impl Db, name: &str) -> Result<Option<i64>> {
     Ok(found.map(|row| row.id))
 }
 
+#[derive(Deserialize)]
+pub struct Listed {
+    pub id: i64,
+    pub name: String,
+    pub state: String,
+}
+
+/// Campaigns that are not closed, oldest first.
+pub fn open(db: &impl Db) -> Result<Vec<Listed>> {
+    db.rows(
+        "SELECT id, name, state FROM campaign WHERE state != 'closed' ORDER BY id",
+        vec![],
+    )
+}
+
+/// Sets the state of a campaign; false if there is no such campaign.
+pub fn set_state(db: &impl Db, name: &str, state: &str) -> Result<bool> {
+    let found: Option<Id> = db.first(
+        "UPDATE campaign SET state = ? WHERE name = ? RETURNING id",
+        vec![state.into(), name.into()],
+    )?;
+    Ok(found.is_some())
+}
+
 /// Inserts the campaign row and returns its id.
 pub fn insert(db: &impl Db, new: &New, now: i64) -> Result<i64> {
     let row: Option<Id> = db.first(

@@ -2,7 +2,8 @@
 
 use super::Outcome;
 use crate::db::Db;
-use crate::{campaign, participant, shard, token};
+use crate::{campaign, lease, participant, result, shard, token};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::{Error, Result};
 
@@ -51,4 +52,101 @@ pub fn create_campaign(db: &impl Db, arguments: Value, now: i64) -> Result<Outco
     Ok(Ok(json!({
         "campaign": new.name, "shards": new.shards, "wanted_twice": twice.len()
     })))
+}
+
+/// Revokes a participant's token and gives back what they hold.
+pub fn revoke_participant(db: &impl Db, arguments: Value) -> Result<Outcome> {
+    let Ok(args) = serde_json::from_value::<participant::New>(arguments) else {
+        return Ok(Err("invalid_arguments"));
+    };
+    let Some(id) = participant::revoke(db, &args.nickname)? else {
+        return Ok(Err("unknown_participant"));
+    };
+    lease::release_all(db, id)?;
+    Ok(Ok(json!({"nickname": args.nickname, "revoked": true})))
+}
+
+pub fn set_campaign_state(db: &impl Db, arguments: Value) -> Result<Outcome> {
+    #[derive(Deserialize)]
+    struct Args {
+        campaign: String,
+        state: String,
+    }
+    let Ok(args) = serde_json::from_value::<Args>(arguments) else {
+        return Ok(Err("invalid_arguments"));
+    };
+    if !["active", "paused", "closed"].contains(&args.state.as_str()) {
+        return Ok(Err("invalid_state"));
+    }
+    if !campaign::set_state(db, &args.campaign, &args.state)? {
+        return Ok(Err("unknown_campaign"));
+    }
+    Ok(Ok(json!({"campaign": args.campaign, "state": args.state})))
+}
+
+pub fn list_results(db: &impl Db, arguments: Value) -> Result<Outcome> {
+    #[derive(Deserialize)]
+    struct Args {
+        campaign: String,
+        verdict: Option<String>,
+    }
+    let Ok(args) = serde_json::from_value::<Args>(arguments) else {
+        return Ok(Err("invalid_arguments"));
+    };
+    let Some(campaign_id) = campaign::id(db, &args.campaign)? else {
+        return Ok(Err("unknown_campaign"));
+    };
+    let results = result::list(db, campaign_id, args.verdict.as_deref())?;
+    Ok(Ok(json!({"campaign": args.campaign, "results": results})))
+}
+
+#[derive(Deserialize)]
+struct ResultArgs {
+    result_id: i64,
+}
+
+/// The stored journal, for verification outside the coordinator.
+pub fn get_result(db: &impl Db, arguments: Value) -> Result<Outcome> {
+    let Ok(args) = serde_json::from_value::<ResultArgs>(arguments) else {
+        return Ok(Err("invalid_arguments"));
+    };
+    let Some(found) = result::find(db, args.result_id)? else {
+        return Ok(Err("unknown_result"));
+    };
+    Ok(Ok(json!({
+        "result_id": args.result_id, "shard": found.shard, "bytes": found.bytes,
+        "sha256": found.sha256, "complete": found.complete == 1, "verdict": found.verdict,
+        "journal_gz_base64": result::load(db, args.result_id)?,
+    })))
+}
+
+/// Settles a pending result: accepted counts toward the shard, rejected frees it.
+pub fn set_verdict(db: &impl Db, arguments: Value) -> Result<Outcome> {
+    #[derive(Deserialize)]
+    struct Args {
+        result_id: i64,
+        verdict: String,
+    }
+    let Ok(args) = serde_json::from_value::<Args>(arguments) else {
+        return Ok(Err("invalid_arguments"));
+    };
+    if args.verdict != "accepted" && args.verdict != "rejected" {
+        return Ok(Err("invalid_verdict"));
+    }
+    let Some(found) = result::find(db, args.result_id)? else {
+        return Ok(Err("unknown_result"));
+    };
+    if found.verdict != "pending" {
+        return Ok(Err("verdict_already_set"));
+    }
+    if args.verdict == "accepted" {
+        if found.complete != 1 {
+            return Ok(Err("result_incomplete"));
+        }
+        shard::accept(db, found.campaign_id, found.shard, 1)?;
+    }
+    result::set_verdict(db, args.result_id, &args.verdict)?;
+    Ok(Ok(
+        json!({"result_id": args.result_id, "verdict": args.verdict}),
+    ))
 }

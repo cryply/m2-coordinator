@@ -84,6 +84,17 @@ pub struct Listed {
     pub state: String,
 }
 
+pub fn find(db: &impl Db, name: &str) -> Result<Option<Listed>> {
+    db.first(
+        "SELECT id, name, state FROM campaign WHERE name = ?",
+        vec![name.into()],
+    )
+}
+
+pub fn delete(db: &impl Db, id: i64) -> Result<()> {
+    db.run("DELETE FROM campaign WHERE id = ?", vec![id.into()])
+}
+
 /// Campaigns that are not closed, oldest first.
 pub fn open(db: &impl Db) -> Result<Vec<Listed>> {
     db.rows(

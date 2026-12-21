@@ -119,6 +119,18 @@ pub fn list(caller: Caller) -> Vec<Value> {
                 json!({"result_id": {"type": "integer"}, "verdict": {"type": "string"}}),
                 &["result_id", "verdict"],
             ),
+            tool(
+                "delete_campaign",
+                "Delete a closed campaign with its shards, leases, results and journals.",
+                json!({"campaign": {"type": "string"}}),
+                &["campaign"],
+            ),
+            tool(
+                "delete_participant",
+                "Delete a revoked participant that has no leases left.",
+                json!({"nickname": {"type": "string"}}),
+                &["nickname"],
+            ),
             status,
         ],
     }
@@ -157,6 +169,8 @@ mod tests {
                 "list_results",
                 "get_result",
                 "set_verdict",
+                "delete_campaign",
+                "delete_participant",
                 "status"
             ]
         );

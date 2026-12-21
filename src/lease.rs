@@ -110,6 +110,22 @@ pub fn release_all(db: &impl Db, participant_id: i64) -> Result<()> {
     )
 }
 
+pub fn delete_all(db: &impl Db, campaign_id: i64) -> Result<()> {
+    db.run(
+        "DELETE FROM lease WHERE campaign_id = ?",
+        vec![campaign_id.into()],
+    )
+}
+
+/// How many leases of any state a participant has.
+pub fn count_of(db: &impl Db, participant_id: i64) -> Result<u32> {
+    let row: Option<Count> = db.first(
+        "SELECT count(*) AS n FROM lease WHERE participant_id = ?",
+        vec![participant_id.into()],
+    )?;
+    Ok(row.map_or(0, |row| row.n))
+}
+
 /// The participant's held leases in a campaign.
 pub fn mine(db: &impl Db, campaign_id: i64, participant_id: i64) -> Result<Vec<Mine>> {
     db.rows(

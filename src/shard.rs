@@ -41,6 +41,13 @@ pub fn create(db: &impl Db, campaign_id: i64, shards: u32, twice: &[u32]) -> Res
     )
 }
 
+pub fn delete_all(db: &impl Db, campaign_id: i64) -> Result<()> {
+    db.run(
+        "DELETE FROM shard WHERE campaign_id = ?",
+        vec![campaign_id.into()],
+    )
+}
+
 /// Counts `by` more accepted results for a shard.
 pub fn accept(db: &impl Db, campaign_id: i64, shard: u32, by: u32) -> Result<()> {
     db.run(

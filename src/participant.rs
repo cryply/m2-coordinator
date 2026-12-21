@@ -48,6 +48,23 @@ pub fn revoke(db: &impl Db, nickname: &str) -> Result<Option<i64>> {
     Ok(found.map(|row| row.id))
 }
 
+#[derive(Deserialize)]
+pub struct Found {
+    pub id: i64,
+    pub revoked: u8,
+}
+
+pub fn find(db: &impl Db, nickname: &str) -> Result<Option<Found>> {
+    db.first(
+        "SELECT id, revoked FROM participant WHERE nickname = ?",
+        vec![nickname.into()],
+    )
+}
+
+pub fn delete(db: &impl Db, id: i64) -> Result<()> {
+    db.run("DELETE FROM participant WHERE id = ?", vec![id.into()])
+}
+
 /// The participant that owns this token hash, unless revoked.
 pub fn id_by_token(db: &impl Db, token_sha256: &str) -> Result<Option<i64>> {
     let found: Option<Id> = db.first(

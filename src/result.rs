@@ -97,6 +97,20 @@ pub fn load(db: &impl Db, result_id: i64) -> Result<String> {
     Ok(pieces.into_iter().map(|piece| piece.data).collect())
 }
 
+/// Deletes the results of a campaign with their journals; run before deleting its leases.
+pub fn delete_all(db: &impl Db, campaign_id: i64) -> Result<()> {
+    db.run(
+        "DELETE FROM result_chunk WHERE result_id IN
+            (SELECT r.id FROM result r JOIN lease l ON l.id = r.lease_id
+             WHERE l.campaign_id = ?)",
+        vec![campaign_id.into()],
+    )?;
+    db.run(
+        "DELETE FROM result WHERE lease_id IN (SELECT id FROM lease WHERE campaign_id = ?)",
+        vec![campaign_id.into()],
+    )
+}
+
 pub fn find(db: &impl Db, id: i64) -> Result<Option<Found>> {
     db.first(
         "SELECT l.campaign_id AS campaign_id, l.shard AS shard, r.bytes AS bytes,

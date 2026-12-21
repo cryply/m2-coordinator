@@ -351,3 +351,49 @@ fn revoking_releases_leases_and_pausing_stops_tasks() {
     set("closed").unwrap();
     assert_eq!(super::public_status(&db).unwrap()["campaigns"], json!([]));
 }
+
+#[test]
+fn cleanup_removes_a_closed_campaign_and_then_its_participants() {
+    let db = setup(2, 0);
+    let lease = take(&db, 1, T0).unwrap();
+    submit(&db, 1, &lease, &gz(2, 10), true).unwrap();
+    let campaign = |tool: fn(&Memory, Value) -> worker::Result<super::Outcome>| {
+        tool(&db, json!({"campaign": "c"})).unwrap()
+    };
+    let person = |tool: fn(&Memory, Value) -> worker::Result<super::Outcome>| {
+        tool(&db, json!({"nickname": "a"})).unwrap()
+    };
+    assert_eq!(
+        campaign(operator::delete_campaign),
+        Err("campaign_not_closed")
+    );
+    assert_eq!(
+        person(operator::delete_participant),
+        Err("participant_not_revoked")
+    );
+    person(operator::revoke_participant).unwrap();
+    assert_eq!(
+        person(operator::delete_participant),
+        Err("participant_has_leases")
+    );
+    operator::set_campaign_state(&db, json!({"campaign": "c", "state": "closed"}))
+        .unwrap()
+        .unwrap();
+    campaign(operator::delete_campaign).unwrap();
+    assert_eq!(campaign(operator::delete_campaign), Err("unknown_campaign"));
+    person(operator::delete_participant).unwrap();
+    #[derive(serde::Deserialize)]
+    struct Count {
+        n: u32,
+    }
+    for table in ["campaign", "shard", "lease", "result", "result_chunk"] {
+        let left: Option<Count> = db
+            .first(&format!("SELECT count(*) AS n FROM {table}"), vec![])
+            .unwrap();
+        assert_eq!(left.unwrap().n, 0, "{table}");
+    }
+    let left: Option<Count> = db
+        .first("SELECT count(*) AS n FROM participant", vec![])
+        .unwrap();
+    assert_eq!(left.unwrap().n, 1);
+}

@@ -174,6 +174,10 @@ impl Coordinator {
             (Caller::Operator, "list_results") => operator::list_results(db, arguments)?,
             (Caller::Operator, "get_result") => operator::get_result(db, arguments)?,
             (Caller::Operator, "set_verdict") => operator::set_verdict(db, arguments)?,
+            (Caller::Operator, "delete_campaign") => operator::delete_campaign(db, arguments)?,
+            (Caller::Operator, "delete_participant") => {
+                operator::delete_participant(db, arguments)?
+            }
             _ => return Ok(None),
         }))
     }

@@ -150,3 +150,43 @@ pub fn set_verdict(db: &impl Db, arguments: Value) -> Result<Outcome> {
         json!({"result_id": args.result_id, "verdict": args.verdict}),
     ))
 }
+
+/// Deletes a closed campaign with its shards, leases, results and journals.
+pub fn delete_campaign(db: &impl Db, arguments: Value) -> Result<Outcome> {
+    #[derive(Deserialize)]
+    struct Args {
+        campaign: String,
+    }
+    let Ok(args) = serde_json::from_value::<Args>(arguments) else {
+        return Ok(Err("invalid_arguments"));
+    };
+    let Some(found) = campaign::find(db, &args.campaign)? else {
+        return Ok(Err("unknown_campaign"));
+    };
+    if found.state != "closed" {
+        return Ok(Err("campaign_not_closed"));
+    }
+    result::delete_all(db, found.id)?;
+    lease::delete_all(db, found.id)?;
+    shard::delete_all(db, found.id)?;
+    campaign::delete(db, found.id)?;
+    Ok(Ok(json!({"campaign": args.campaign, "deleted": true})))
+}
+
+/// Deletes a revoked participant that no remaining campaign refers to.
+pub fn delete_participant(db: &impl Db, arguments: Value) -> Result<Outcome> {
+    let Ok(args) = serde_json::from_value::<participant::New>(arguments) else {
+        return Ok(Err("invalid_arguments"));
+    };
+    let Some(found) = participant::find(db, &args.nickname)? else {
+        return Ok(Err("unknown_participant"));
+    };
+    if found.revoked != 1 {
+        return Ok(Err("participant_not_revoked"));
+    }
+    if lease::count_of(db, found.id)? > 0 {
+        return Ok(Err("participant_has_leases"));
+    }
+    participant::delete(db, found.id)?;
+    Ok(Ok(json!({"nickname": args.nickname, "deleted": true})))
+}

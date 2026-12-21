@@ -196,6 +196,10 @@ participant.
 - `set_verdict {"result_id","verdict"}` -> accepted raises `shard.accepted`;
   rejected returns the shard to the pool. Only a pending result can be settled,
   and only a complete one can be accepted.
+- `delete_campaign {"campaign"}` -> removes a closed campaign with its shards,
+  leases, results and journals (for dry runs and finished campaigns).
+- `delete_participant {"nickname"}` -> removes a revoked participant that has
+  no leases left.
 
 ## 7. Storing journals
 

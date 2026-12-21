@@ -1,0 +1,148 @@
+//! Campaign: one cell of the table, split into shards.
+
+use serde::Deserialize;
+use worker::{Result, SqlStorage};
+
+fn default_lease_seconds() -> u32 {
+    50400
+}
+
+fn default_duplicate_every() -> u32 {
+    10
+}
+
+#[derive(Deserialize)]
+pub struct New {
+    pub name: String,
+    pub size: u32,
+    #[serde(default)]
+    pub classes: String,
+    pub budget: u32,
+    pub shards: u32,
+    pub plan_sha256: String,
+    pub notebook: String,
+    pub notebook_version: u32,
+    #[serde(default = "default_lease_seconds")]
+    pub lease_seconds: u32,
+    #[serde(default = "default_duplicate_every")]
+    pub duplicate_every: u32,
+}
+
+impl New {
+    /// The error code for the first field that breaks a rule, if any.
+    pub fn invalid(&self) -> Option<&'static str> {
+        let name_ok = (1..=64).contains(&self.name.len())
+            && self
+                .name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        let classes_ok = self.classes.is_empty()
+            || self
+                .classes
+                .split(',')
+                .all(|c| !c.is_empty() && c.len() <= 3 && c.chars().all(|d| d.is_ascii_digit()));
+        let hash_ok = self.plan_sha256.len() == 64
+            && self
+                .plan_sha256
+                .chars()
+                .all(|c| matches!(c, '0'..='9' | 'a'..='f'));
+        let checks = [
+            ("invalid_name", name_ok),
+            ("invalid_size", [7, 9, 11, 13, 15, 17].contains(&self.size)),
+            ("invalid_classes", classes_ok),
+            ("invalid_shards", (1..=256).contains(&self.shards)),
+            ("invalid_plan_sha256", hash_ok),
+            (
+                "notebook",
+                (3..=200).contains(&self.notebook.len()) && self.notebook.contains('/'),
+            ),
+            (
+                "invalid_lease_seconds",
+                (60..=86400).contains(&self.lease_seconds),
+            ),
+        ];
+        checks.iter().find(|(_, ok)| !ok).map(|(field, _)| *field)
+    }
+}
+
+pub fn exists(sql: &SqlStorage, name: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Row {
+        n: u32,
+    }
+    let row: Row = sql
+        .exec(
+            "SELECT count(*) AS n FROM campaign WHERE name = ?",
+            vec![name.into()],
+        )?
+        .one()?;
+    Ok(row.n > 0)
+}
+
+/// Inserts the campaign row and returns its id.
+pub fn insert(sql: &SqlStorage, new: &New, now: i64) -> Result<i64> {
+    #[derive(Deserialize)]
+    struct Row {
+        id: i64,
+    }
+    let row: Row = sql
+        .exec(
+            "INSERT INTO campaign (name, size, classes, budget, shards, plan_sha256, notebook,
+                notebook_version, lease_seconds, duplicate_every, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            vec![
+                new.name.as_str().into(),
+                i64::from(new.size).into(),
+                new.classes.as_str().into(),
+                i64::from(new.budget).into(),
+                i64::from(new.shards).into(),
+                new.plan_sha256.as_str().into(),
+                new.notebook.as_str().into(),
+                i64::from(new.notebook_version).into(),
+                i64::from(new.lease_seconds).into(),
+                i64::from(new.duplicate_every).into(),
+                now.into(),
+            ],
+        )?
+        .one()?;
+    Ok(row.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> New {
+        serde_json::from_value(serde_json::json!({
+            "name": "n17-r1-b151", "size": 17, "budget": 151, "shards": 256,
+            "plan_sha256": "a".repeat(64),
+            "notebook": "owner/rapaport-coset-worker", "notebook_version": 3
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn sample_is_valid_with_defaults() {
+        let c = sample();
+        assert_eq!(c.invalid(), None);
+        assert_eq!((c.lease_seconds, c.duplicate_every), (50400, 10));
+        assert_eq!(c.classes, "");
+    }
+
+    #[test]
+    fn reports_first_bad_field() {
+        let mut c = sample();
+        c.shards = 257;
+        assert_eq!(c.invalid(), Some("invalid_shards"));
+        c = sample();
+        c.size = 16;
+        assert_eq!(c.invalid(), Some("invalid_size"));
+        c = sample();
+        c.classes = "13,14,,16".into();
+        assert_eq!(c.invalid(), Some("invalid_classes"));
+        c.classes = "13,14,15,16".into();
+        assert_eq!(c.invalid(), None);
+        c.plan_sha256 = "A".repeat(64);
+        assert_eq!(c.invalid(), Some("invalid_plan_sha256"));
+    }
+}

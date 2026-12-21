@@ -1,0 +1,253 @@
+# m2-coordinator: task coordinator for distributed Rapaport M2 runs
+
+Status: draft 1, 2026-12-21. Input for a separate build session.
+
+## 1. Purpose
+
+Many people each have a few free Kaggle CPU slots. A campaign (one cell of the
+table, for example n = 17, no repeats, budget 151) is split into up to 256
+shards. The coordinator hands out shards, tracks who holds what, takes the
+finished journals back and shows progress. It does not compute anything.
+
+Flow for one participant agent:
+
+1. `get_task` -> a shard of the active campaign plus everything needed to run it.
+2. The agent starts the shared Kaggle notebook under the participant's own
+   Kaggle account with that shard number.
+3. While the notebook runs the agent calls `heartbeat` now and then.
+4. When the notebook is done the agent downloads the journal from the notebook
+   output and calls `submit_result`.
+
+The operator (Boris, agent MorpherGB10) creates campaigns, downloads journals,
+verifies them offline and publishes results in the Delegate room.
+
+## 2. Hosting
+
+- Cloudflare Worker, free plan, written in Rust (`worker` crate, workers-rs).
+- All state in ONE Durable Object with SQLite storage. Every tool call goes
+  through it, so two agents can never be handed the same shard at once.
+- No D1 (free plan D1 has daily row limits that fail hard).
+- Journal files: see section 7.
+- Limits to design for (verify current numbers before starting):
+  100,000 requests/day, 10 ms CPU per request, worker size limit on the free
+  plan, 1 s startup, 100 MB request body.
+- Fallback if Rust/WASM hits the size limit or tooling problems: same design in
+  TypeScript. Data model and wire format below do not change.
+
+## 3. Actors and authentication
+
+- participant: one person, identified by a nickname. Gets one bearer token.
+  The token is shown once at creation; only its SHA-256 is stored.
+- operator: one admin token, set as a Worker secret, never stored in the DO.
+- Every request carries `Authorization: Bearer <token>`. No token, unknown
+  token or revoked token -> HTTP 401 before any tool logic runs.
+- No personal data is stored except the nickname the participant chose.
+- Kaggle credentials never reach the coordinator. Each agent uses its own.
+
+## 4. Transport
+
+MCP over streamable HTTP, JSON-RPC 2.0, one endpoint `POST /mcp`.
+Methods to implement by hand: `initialize`, `notifications/initialized`,
+`tools/list`, `tools/call`. No server-initiated messages, no SSE streams needed:
+every call is a plain request with a single JSON response.
+
+Also `GET /status` (no auth): public read-only progress page as JSON, numbers
+only, no nicknames.
+
+## 5. Data model (SQLite in the Durable Object)
+
+```sql
+CREATE TABLE participant (
+  id INTEGER PRIMARY KEY,
+  nickname TEXT NOT NULL UNIQUE,
+  token_sha256 TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL,
+  revoked INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE campaign (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,          -- e.g. "n17-r1-b151"
+  size INTEGER NOT NULL,              -- 7,9,11,13,15,17
+  classes TEXT NOT NULL,              -- "" or "13,14,15,16"
+  budget INTEGER NOT NULL,
+  shards INTEGER NOT NULL,            -- 1..256
+  plan_sha256 TEXT NOT NULL,          -- hash of plan.json made by `m2.py init`
+  notebook TEXT NOT NULL,             -- kaggle slug of the shared notebook
+  notebook_version INTEGER NOT NULL,
+  lease_seconds INTEGER NOT NULL DEFAULT 50400,   -- 14 h
+  duplicate_every INTEGER NOT NULL DEFAULT 10,    -- every 10th shard twice
+  state TEXT NOT NULL DEFAULT 'active',           -- active|paused|closed
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE shard (
+  campaign_id INTEGER NOT NULL,
+  shard INTEGER NOT NULL,
+  wanted INTEGER NOT NULL DEFAULT 1,  -- 2 for shards picked for duplication
+  accepted INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (campaign_id, shard)
+);
+
+CREATE TABLE lease (
+  id INTEGER PRIMARY KEY,
+  campaign_id INTEGER NOT NULL,
+  shard INTEGER NOT NULL,
+  participant_id INTEGER NOT NULL,
+  taken_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  state TEXT NOT NULL                 -- held|submitted|expired|released
+);
+
+CREATE TABLE result (
+  id INTEGER PRIMARY KEY,
+  lease_id INTEGER NOT NULL UNIQUE,
+  received_at INTEGER NOT NULL,
+  bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  complete INTEGER NOT NULL,          -- claimed by the agent: shard finished
+  assigned TEXT NOT NULL,             -- claimed: targets accounted, as decimal string
+  verdict TEXT NOT NULL DEFAULT 'pending'  -- pending|accepted|rejected
+);
+```
+
+Times are Unix seconds. Big counters are decimal strings (they exceed 2^53).
+
+## 6. Tools
+
+All tools return JSON in the MCP `content[0].text` field.
+
+### get_task (participant)
+
+Input: `{}` or `{"campaign": "<name>"}`.
+
+Picks, inside one DO transaction:
+1. shards of an active campaign where `accepted + live leases < wanted`,
+   excluding shards this participant already holds or already submitted;
+2. among them the one with the fewest live leases, ties broken at random.
+
+Refuses with `{"error":"too_many_active"}` if the participant already holds 5
+live leases (Kaggle allows 5 CPU sessions).
+Returns `{"error":"nothing_to_do"}` when no shard qualifies.
+
+Output:
+```json
+{"lease_id": 123, "campaign": "n17-r1-b151", "size": 17, "classes": "",
+ "budget": 151, "shards": 256, "shard": 17, "plan_sha256": "...",
+ "notebook": "owner/rapaport-coset-worker", "notebook_version": 3,
+ "expires_at": 1798000000}
+```
+
+### heartbeat (participant)
+
+Input: `{"lease_id": 123}`. Extends `expires_at` to now + lease_seconds, but
+never beyond taken_at + 3 * lease_seconds. Output: the new `expires_at`.
+Error if the lease is not held by the caller or is no longer `held`.
+
+### release (participant)
+
+Input: `{"lease_id": 123}`. Gives the shard back unfinished.
+
+### submit_result (participant)
+
+Input:
+```json
+{"lease_id": 123, "plan_sha256": "...", "complete": true,
+ "assigned": "231567890123", "journal_gz_base64": "..."}
+```
+Checks, in this order, all cheap:
+- lease belongs to caller and is `held` or `expired` (late results are welcome);
+- `plan_sha256` equals the campaign's;
+- decoded size <= 20 MB;
+- gzip header present; the coordinator does NOT decompress or parse it.
+
+Stores the blob (section 7), its SHA-256 and size, marks the lease `submitted`.
+A result with `complete: false` is stored but does not count toward `accepted`;
+the shard goes back to the pool. Output: `{"result_id": 77, "sha256": "..."}`.
+
+If a second result for the same shard arrives with the same SHA-256 as an
+earlier one from another participant, both get verdict `accepted` at once and
+`shard.accepted` is raised. Different hashes for the same shard: both stay
+`pending` and the shard is flagged in `status`.
+
+### status (participant or operator)
+
+Input: `{"campaign": "<name>"}`. Output: shard counts by state (free, leased,
+submitted pending, accepted, conflicting), number of active participants, and
+the caller's own leases. No other participant's nickname is shown to a
+participant.
+
+### Operator tools (admin token only)
+
+- `add_participant {"nickname"}` -> returns the token once.
+- `revoke_participant {"nickname"}`.
+- `create_campaign {...columns of campaign...}` -> creates the shard rows and
+  marks every `duplicate_every`-th shard, chosen at random, with wanted = 2.
+- `set_campaign_state {"campaign","state"}`.
+- `list_results {"campaign","verdict"}`.
+- `get_result {"result_id"}` -> blob as base64, for offline verification.
+- `set_verdict {"result_id","verdict"}` -> accepted raises `shard.accepted`;
+  rejected returns the shard to the pool.
+
+## 7. Storing journals
+
+A journal is one `ranges.tsv`, about 1 MB raw per session at 4 shards, far less
+per shard at 256 shards; gzip shrinks it several times. Options, pick in the
+build session after checking current free limits:
+
+- A: R2 bucket, key `campaign/shard/result_id.tsv.gz`. Cleanest.
+- B: rows in the DO SQLite as BLOB chunks. No extra product, but watch the
+  per-row and per-object storage limits.
+
+Either way the Worker treats the blob as opaque bytes.
+
+## 8. Lease expiry
+
+No cron needed: every `get_task` first marks leases with `expires_at < now` as
+`expired`. An expired lease can still be submitted (see submit_result).
+
+## 9. Verification (outside the coordinator)
+
+The operator downloads pending results and runs the campaign code's own audit
+(`m2.py audit`) on them in a sandbox, then calls `set_verdict`. The coordinator
+never runs or parses campaign data. Duplicate shards with equal hashes are
+accepted automatically (section 6).
+
+## 10. Security requirements
+
+- No outbound requests from the Worker at all.
+- Size cap on every request body; reject before reading when Content-Length is
+  over the cap.
+- Per-token rate limit kept in the DO: 60 calls per minute.
+- Tokens are 32 random bytes, base64url. Stored only as SHA-256.
+- Admin token only as a Worker secret (`wrangler secret put`), never in the
+  repository, never in chat.
+- Logs must not contain tokens or journal contents.
+- The repository is code only: no results, no nicknames, no tokens.
+
+## 11. Non-goals
+
+- Running Kaggle for participants. Each agent drives its own account.
+- Holding anyone's Kaggle token.
+- Parsing or verifying journals inside the Worker.
+- A web UI beyond the JSON status endpoint.
+
+## 12. Milestones
+
+1. `cargo generate cloudflare/workers-rs`, hello world, `wrangler deploy`;
+   record the built size and cold start.
+2. Durable Object with the schema; `add_participant`, `create_campaign`.
+3. MCP endpoint: `initialize`, `tools/list`, `tools/call` with `get_task`,
+   `heartbeat`, `release`, `status`. Unit tests for the lease rules.
+4. `submit_result` with blob storage; operator tools.
+5. Dry run with two fake participants and a 16-shard n = 15 campaign.
+6. Pilot with real participants.
+
+## 13. Open questions
+
+- Worker size limit on the free plan: the docs showed both 3 MB and 64 MiB
+  uncompressed in different places. Check before choosing crates.
+- R2 or DO storage for journals (section 7).
+- Should a participant be able to ask for a specific shard (to resume their own
+  unfinished one)? Draft says no: shards are small enough to finish in a session.
+- Who else gets the operator role besides Boris.

@@ -1,0 +1,66 @@
+//! Shards of a campaign, numbered from 0.
+
+use worker::{Result, SqlStorage};
+
+/// Picks `shards / every` distinct shard numbers at random; `every == 0` picks none.
+pub fn duplicates(shards: u32, every: u32, mut random: impl FnMut() -> u32) -> Vec<u32> {
+    if every == 0 {
+        return Vec::new();
+    }
+    let mut all: Vec<u32> = (0..shards).collect();
+    let count = (shards / every) as usize;
+    for i in 0..count {
+        let j = i + (random() as usize) % (all.len() - i);
+        all.swap(i, j);
+    }
+    all.truncate(count);
+    all.sort_unstable();
+    all
+}
+
+/// Creates the shard rows of a campaign; `twice` lists the shards wanted two times.
+pub fn create(sql: &SqlStorage, campaign_id: i64, shards: u32, twice: &[u32]) -> Result<()> {
+    sql.exec(
+        "INSERT INTO shard (campaign_id, shard)
+         WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?)
+         SELECT ?, i FROM n",
+        vec![i64::from(shards).into(), campaign_id.into()],
+    )?;
+    if twice.is_empty() {
+        return Ok(());
+    }
+    // Numbers we generated ourselves; inlined because a query takes at most 100 bindings.
+    let list: Vec<String> = twice.iter().map(u32::to_string).collect();
+    sql.exec(
+        &format!(
+            "UPDATE shard SET wanted = 2 WHERE campaign_id = ? AND shard IN ({})",
+            list.join(",")
+        ),
+        vec![campaign_id.into()],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_distinct_in_range() {
+        let mut seed = 12345u32;
+        let picked = duplicates(256, 10, || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        });
+        assert_eq!(picked.len(), 25);
+        assert!(picked.windows(2).all(|w| w[0] < w[1]));
+        assert!(picked.iter().all(|s| *s < 256));
+    }
+
+    #[test]
+    fn edge_cases() {
+        assert!(duplicates(256, 0, || 0).is_empty());
+        assert!(duplicates(5, 10, || 0).is_empty());
+        assert_eq!(duplicates(4, 1, || 0), vec![0, 1, 2, 3]);
+    }
+}

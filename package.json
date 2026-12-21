@@ -1,0 +1,10 @@
+{
+  "name": "m2-coordinator",
+  "private": true,
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "devDependencies": {
+    "wrangler": "4.176.2"
+  }
+}

@@ -1,17 +1,25 @@
 mod campaign;
+mod db;
+mod lease;
 mod participant;
+mod progress;
 mod rpc;
 mod schema;
 mod shard;
+mod task;
 mod token;
+mod tools;
+mod usecase;
 
 use serde_json::{json, Value};
+use usecase::{agent, operator, Caller, Outcome};
 use worker::*;
 
 /// Largest accepted request body: a 4 MB journal as base64 plus the JSON around it.
 const MAX_BODY: u64 = 6 * 1024 * 1024;
 
-type Outcome = std::result::Result<Value, &'static str>;
+/// MCP revisions this server answers to; the last one is offered to unknown clients.
+const PROTOCOLS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
@@ -46,89 +54,84 @@ impl DurableObject for Coordinator {
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
-        if req.method() != Method::Post || req.path() != "/mcp" {
+        if req.path() != "/mcp" {
             return Response::error("not found", 404);
         }
-        let header = req.headers().get("authorization")?.unwrap_or_default();
-        let admin = self.env.secret("ADMIN_TOKEN")?.to_string();
-        let is_admin = token::bearer(&header).is_some_and(|t| token::matches(t, &admin));
-        if !is_admin {
-            return Response::error("unauthorized", 401);
+        if req.method() != Method::Post {
+            return Response::error("method not allowed", 405);
         }
-        let reply = match serde_json::from_str::<rpc::Call>(&req.text().await?) {
-            Ok(call) => self.dispatch(call)?,
-            Err(_) => rpc::error(&Value::Null, rpc::PARSE_ERROR, "parse error"),
+        let header = req.headers().get("authorization")?.unwrap_or_default();
+        let Some(caller) = self.caller(&header)? else {
+            return Response::error("unauthorized", 401);
         };
-        Response::from_json(&reply)
+        let Ok(call) = serde_json::from_str::<rpc::Call>(&req.text().await?) else {
+            let reply = rpc::error(&Value::Null, rpc::PARSE_ERROR, "parse error");
+            return Response::from_json(&reply);
+        };
+        if call.id.is_null() {
+            // A notification: nothing to answer.
+            return Ok(Response::empty()?.with_status(202));
+        }
+        Response::from_json(&self.dispatch(caller, call)?)
     }
 }
 
 impl Coordinator {
-    fn dispatch(&self, call: rpc::Call) -> Result<Value> {
-        if call.method != "tools/call" {
-            return Ok(rpc::error(
-                &call.id,
-                rpc::METHOD_NOT_FOUND,
-                "method not found",
-            ));
+    /// Who a bearer token belongs to, if anyone.
+    fn caller(&self, header: &str) -> Result<Option<Caller>> {
+        let Some(presented) = token::bearer(header) else {
+            return Ok(None);
+        };
+        if token::matches(presented, &self.env.secret("ADMIN_TOKEN")?.to_string()) {
+            return Ok(Some(Caller::Operator));
         }
-        let Ok(tool) = serde_json::from_value::<rpc::ToolCall>(call.params) else {
-            return Ok(rpc::error(&call.id, rpc::INVALID_PARAMS, "invalid params"));
-        };
-        let outcome = match tool.name.as_str() {
-            "add_participant" => self.add_participant(tool.arguments)?,
-            "create_campaign" => self.create_campaign(tool.arguments)?,
-            _ => return Ok(rpc::error(&call.id, rpc::INVALID_PARAMS, "unknown tool")),
-        };
-        Ok(rpc::tool(&call.id, outcome))
+        let id = participant::id_by_token(&self.sql, &token::sha256_hex(presented))?;
+        Ok(id.map(Caller::Participant))
     }
 
-    /// Registers a participant and returns the token, which is never shown again.
-    fn add_participant(&self, arguments: Value) -> Result<Outcome> {
-        let Ok(new) = serde_json::from_value::<participant::New>(arguments) else {
-            return Ok(Err("invalid_arguments"));
-        };
-        if !new.is_valid() {
-            return Ok(Err("invalid_nickname"));
-        }
-        if participant::exists(&self.sql, &new.nickname)? {
-            return Ok(Err("nickname_taken"));
-        }
-        let token = token::Token::random().map_err(|e| Error::RustError(e.to_string()))?;
-        participant::insert(&self.sql, &new.nickname, &token.sha256(), now())?;
-        Ok(Ok(
-            json!({"nickname": new.nickname, "token": token.as_str()}),
-        ))
-    }
-
-    /// Creates a campaign with its shard rows; some shards are wanted twice.
-    fn create_campaign(&self, arguments: Value) -> Result<Outcome> {
-        let Ok(new) = serde_json::from_value::<campaign::New>(arguments) else {
-            return Ok(Err("invalid_arguments"));
-        };
-        if let Some(code) = new.invalid() {
-            return Ok(Err(code));
-        }
-        if campaign::exists(&self.sql, &new.name)? {
-            return Ok(Err("campaign_exists"));
-        }
-        let mut failed = None;
-        let twice = shard::duplicates(new.shards, new.duplicate_every, || {
-            let mut bytes = [0u8; 4];
-            if let Err(e) = getrandom::getrandom(&mut bytes) {
-                failed = Some(e);
+    fn dispatch(&self, caller: Caller, call: rpc::Call) -> Result<Value> {
+        let id = &call.id;
+        Ok(match call.method.as_str() {
+            "initialize" => {
+                let asked = call.params["protocolVersion"].as_str().unwrap_or_default();
+                let version = PROTOCOLS
+                    .iter()
+                    .find(|v| **v == asked)
+                    .unwrap_or(&PROTOCOLS[PROTOCOLS.len() - 1]);
+                rpc::result(
+                    id,
+                    json!({
+                        "protocolVersion": version,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "m2-coordinator", "version": env!("CARGO_PKG_VERSION")},
+                    }),
+                )
             }
-            u32::from_le_bytes(bytes)
-        });
-        if let Some(e) = failed {
-            return Err(Error::RustError(e.to_string()));
-        }
-        // No await between the writes below, so the object commits them together.
-        let id = campaign::insert(&self.sql, &new, now())?;
-        shard::create(&self.sql, id, new.shards, &twice)?;
-        Ok(Ok(json!({
-            "campaign": new.name, "shards": new.shards, "wanted_twice": twice.len()
-        })))
+            "ping" => rpc::result(id, json!({})),
+            "tools/list" => rpc::result(id, json!({"tools": tools::list(caller)})),
+            "tools/call" => match serde_json::from_value::<rpc::ToolCall>(call.params) {
+                Ok(tool) => match self.call(caller, &tool.name, tool.arguments)? {
+                    Some(outcome) => rpc::tool(id, outcome),
+                    None => rpc::error(id, rpc::INVALID_PARAMS, "unknown tool"),
+                },
+                Err(_) => rpc::error(id, rpc::INVALID_PARAMS, "invalid params"),
+            },
+            _ => rpc::error(id, rpc::METHOD_NOT_FOUND, "method not found"),
+        })
+    }
+
+    /// Runs a tool the caller is allowed to use; `None` if there is no such tool for them.
+    fn call(&self, caller: Caller, name: &str, arguments: Value) -> Result<Option<Outcome>> {
+        let (db, now) = (&self.sql, now());
+        Ok(Some(match (caller, name) {
+            (_, "status") => usecase::status(db, caller, arguments, now)?,
+            (Caller::Operator, "add_participant") => operator::add_participant(db, arguments, now)?,
+            (Caller::Operator, "create_campaign") => operator::create_campaign(db, arguments, now)?,
+            (Caller::Participant(id), "get_task") => agent::get_task(db, id, arguments, now)?,
+            (Caller::Participant(id), "heartbeat") => agent::heartbeat(db, id, arguments, now)?,
+            (Caller::Participant(id), "release") => agent::release(db, id, arguments, now)?,
+            _ => return Ok(None),
+        }))
     }
 }
 

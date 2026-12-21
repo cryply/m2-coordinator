@@ -9,6 +9,7 @@ pub const INVALID_PARAMS: i32 = -32602;
 
 #[derive(Deserialize)]
 pub struct Call {
+    /// Absent on notifications.
     #[serde(default)]
     pub id: Value,
     pub method: String,
@@ -23,6 +24,10 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
+pub fn result(id: &Value, value: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": value})
+}
+
 pub fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
@@ -33,10 +38,10 @@ pub fn tool(id: &Value, outcome: Result<Value, &str>) -> Value {
         Ok(value) => (value, false),
         Err(code) => (json!({"error": code}), true),
     };
-    json!({"jsonrpc": "2.0", "id": id, "result": {
-        "content": [{"type": "text", "text": body.to_string()}],
-        "isError": failed,
-    }})
+    result(
+        id,
+        json!({"content": [{"type": "text", "text": body.to_string()}], "isError": failed}),
+    )
 }
 
 #[cfg(test)]

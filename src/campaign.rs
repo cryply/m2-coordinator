@@ -1,7 +1,8 @@
 //! Campaign: one cell of the table, split into shards.
 
+use crate::db::Db;
 use serde::Deserialize;
-use worker::{Result, SqlStorage};
+use worker::Result;
 
 fn default_lease_seconds() -> u32 {
     50400
@@ -65,47 +66,39 @@ impl New {
     }
 }
 
-pub fn exists(sql: &SqlStorage, name: &str) -> Result<bool> {
-    #[derive(Deserialize)]
-    struct Row {
-        n: u32,
-    }
-    let row: Row = sql
-        .exec(
-            "SELECT count(*) AS n FROM campaign WHERE name = ?",
-            vec![name.into()],
-        )?
-        .one()?;
-    Ok(row.n > 0)
+#[derive(Deserialize)]
+struct Id {
+    id: i64,
+}
+
+pub fn id(db: &impl Db, name: &str) -> Result<Option<i64>> {
+    let found: Option<Id> =
+        db.first("SELECT id FROM campaign WHERE name = ?", vec![name.into()])?;
+    Ok(found.map(|row| row.id))
 }
 
 /// Inserts the campaign row and returns its id.
-pub fn insert(sql: &SqlStorage, new: &New, now: i64) -> Result<i64> {
-    #[derive(Deserialize)]
-    struct Row {
-        id: i64,
-    }
-    let row: Row = sql
-        .exec(
-            "INSERT INTO campaign (name, size, classes, budget, shards, plan_sha256, notebook,
-                notebook_version, lease_seconds, duplicate_every, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-            vec![
-                new.name.as_str().into(),
-                i64::from(new.size).into(),
-                new.classes.as_str().into(),
-                i64::from(new.budget).into(),
-                i64::from(new.shards).into(),
-                new.plan_sha256.as_str().into(),
-                new.notebook.as_str().into(),
-                i64::from(new.notebook_version).into(),
-                i64::from(new.lease_seconds).into(),
-                i64::from(new.duplicate_every).into(),
-                now.into(),
-            ],
-        )?
-        .one()?;
-    Ok(row.id)
+pub fn insert(db: &impl Db, new: &New, now: i64) -> Result<i64> {
+    let row: Option<Id> = db.first(
+        "INSERT INTO campaign (name, size, classes, budget, shards, plan_sha256, notebook,
+            notebook_version, lease_seconds, duplicate_every, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        vec![
+            new.name.as_str().into(),
+            i64::from(new.size).into(),
+            new.classes.as_str().into(),
+            i64::from(new.budget).into(),
+            i64::from(new.shards).into(),
+            new.plan_sha256.as_str().into(),
+            new.notebook.as_str().into(),
+            i64::from(new.notebook_version).into(),
+            i64::from(new.lease_seconds).into(),
+            i64::from(new.duplicate_every).into(),
+            now.into(),
+        ],
+    )?;
+    row.map(|row| row.id)
+        .ok_or_else(|| "insert returned no id".into())
 }
 
 #[cfg(test)]

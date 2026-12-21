@@ -16,6 +16,9 @@ sha2 = "0.10"
 base64 = "0.22"
 getrandom = { version = "0.2", features = ["js"] }
 
+[dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+
 [profile.release]
 lto = true
 codegen-units = 1

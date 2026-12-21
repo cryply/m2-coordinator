@@ -1,7 +1,8 @@
 //! Participant: a nickname and the hash of its bearer token.
 
+use crate::db::Db;
 use serde::Deserialize;
-use worker::{Result, SqlStorage};
+use worker::Result;
 
 #[derive(Deserialize)]
 pub struct New {
@@ -18,26 +19,33 @@ impl New {
     }
 }
 
-pub fn exists(sql: &SqlStorage, nickname: &str) -> Result<bool> {
-    #[derive(Deserialize)]
-    struct Row {
-        n: u32,
-    }
-    let row: Row = sql
-        .exec(
-            "SELECT count(*) AS n FROM participant WHERE nickname = ?",
-            vec![nickname.into()],
-        )?
-        .one()?;
-    Ok(row.n > 0)
+#[derive(Deserialize)]
+struct Id {
+    id: i64,
 }
 
-pub fn insert(sql: &SqlStorage, nickname: &str, token_sha256: &str, now: i64) -> Result<()> {
-    sql.exec(
+pub fn exists(db: &impl Db, nickname: &str) -> Result<bool> {
+    let found: Option<Id> = db.first(
+        "SELECT id FROM participant WHERE nickname = ?",
+        vec![nickname.into()],
+    )?;
+    Ok(found.is_some())
+}
+
+pub fn insert(db: &impl Db, nickname: &str, token_sha256: &str, now: i64) -> Result<()> {
+    db.run(
         "INSERT INTO participant (nickname, token_sha256, created_at) VALUES (?, ?, ?)",
         vec![nickname.into(), token_sha256.into(), now.into()],
+    )
+}
+
+/// The participant that owns this token hash, unless revoked.
+pub fn id_by_token(db: &impl Db, token_sha256: &str) -> Result<Option<i64>> {
+    let found: Option<Id> = db.first(
+        "SELECT id FROM participant WHERE token_sha256 = ? AND revoked = 0",
+        vec![token_sha256.into()],
     )?;
-    Ok(())
+    Ok(found.map(|row| row.id))
 }
 
 #[cfg(test)]

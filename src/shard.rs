@@ -1,6 +1,7 @@
 //! Shards of a campaign, numbered from 0.
 
-use worker::{Result, SqlStorage};
+use crate::db::Db;
+use worker::Result;
 
 /// Picks `shards / every` distinct shard numbers at random; `every == 0` picks none.
 pub fn duplicates(shards: u32, every: u32, mut random: impl FnMut() -> u32) -> Vec<u32> {
@@ -19,8 +20,8 @@ pub fn duplicates(shards: u32, every: u32, mut random: impl FnMut() -> u32) -> V
 }
 
 /// Creates the shard rows of a campaign; `twice` lists the shards wanted two times.
-pub fn create(sql: &SqlStorage, campaign_id: i64, shards: u32, twice: &[u32]) -> Result<()> {
-    sql.exec(
+pub fn create(db: &impl Db, campaign_id: i64, shards: u32, twice: &[u32]) -> Result<()> {
+    db.run(
         "INSERT INTO shard (campaign_id, shard)
          WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?)
          SELECT ?, i FROM n",
@@ -31,14 +32,13 @@ pub fn create(sql: &SqlStorage, campaign_id: i64, shards: u32, twice: &[u32]) ->
     }
     // Numbers we generated ourselves; inlined because a query takes at most 100 bindings.
     let list: Vec<String> = twice.iter().map(u32::to_string).collect();
-    sql.exec(
+    db.run(
         &format!(
             "UPDATE shard SET wanted = 2 WHERE campaign_id = ? AND shard IN ({})",
             list.join(",")
         ),
         vec![campaign_id.into()],
-    )?;
-    Ok(())
+    )
 }
 
 #[cfg(test)]

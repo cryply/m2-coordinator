@@ -11,31 +11,59 @@ Durable Object, and it fits the free plan. The design is in [SPEC.md](SPEC.md).
 
 ## For participants
 
-The operator gives you two things: the service URL and a bearer token. The
-token is shown once; keep it like a password.
+You need three things:
+
+- the service URL and a bearer token from the operator (the token is shown
+  once; keep it like a password);
+- your own Kaggle account. One person, one account: nobody else's Kaggle
+  credentials are ever used or asked for;
+- membership in the CayleyPy group on Kaggle. The notebook
+  `morphergb10/rapaport-coset-worker` and the dataset with the campaign code
+  are shared with that group; without it there is nothing to run.
 
 The service speaks MCP over streamable HTTP at `POST <url>/mcp`. Point an MCP
 client at it with the header `Authorization: Bearer <token>`, or call it with
 plain JSON-RPC:
 
 ```
-curl -s <url>/mcp -H "Authorization: Bearer <token>" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_task","arguments":{}}}'
+curl -s <url>/mcp -H "Authorization: Bearer <token>" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_task","arguments":{"campaign":"<name>"}}}'
 ```
 
-The loop for one shard:
+### One shard, step by step
 
-1. `get_task` returns a lease: `lease_id`, the shard number (from 0), the
-   campaign parameters, the notebook slug and version, the `plan` id and
-   `expires_at`. Pass `{"campaign": "<name>"}` to stay inside one campaign;
-   without it you get a shard of any active campaign.
-2. Start the shared notebook under your own Kaggle account with that shard.
-3. While it runs, call `heartbeat {"lease_id"}` now and then. A lease lasts
-   `lease_seconds` and can be extended up to three such periods in total.
-4. When it is done, call `submit_result` with the gzip journal as base64:
-   `{"lease_id", "plan", "complete", "assigned", "digest", "journal_gz_base64"}`.
-   `plan` is the plan id from `get_task`; `digest` is described below.
+1. **Take a task.** `get_task {"campaign": "<name>"}` returns a lease:
+   `lease_id`, `shard` (numbered from 0), `notebook`, `notebook_version`,
+   `plan` and `expires_at`. Without a campaign name you get a shard of any
+   active campaign.
+2. **Copy the notebook.** Copy `morphergb10/rapaport-coset-worker` to your own
+   account (Copy & Edit). Use the version named in `notebook_version`.
+3. **Set the shard.** The first line of the notebook is `SHARDS = [...]`. Put
+   your shard number there, for example `SHARDS = [17]`.
+4. **Run it** under your account. While it runs, call
+   `heartbeat {"lease_id"}` now and then: a lease lasts `lease_seconds` and can
+   be extended up to three such periods in total.
+5. **Collect the output.** The run leaves two files per shard in `result/`:
+   `<campaign>-shard-NNN.json` and `<campaign>-shard-NNN.ranges.tsv.gz`
+   (NNN is the shard number with three digits, `017`). The json holds what you
+   hand in: `plan`, `complete`, `assigned`, `digest`.
+6. **Hand it in.** Call `submit_result` with `lease_id` from step 1, the
+   fields `plan`, `complete`, `assigned`, `digest` exactly as in the json, and
+   the gz file as base64 in `journal_gz_base64`. Do not unpack, edit or
+   recompress the gz. The helper does all of it and first checks that the
+   journal matches the digest:
+
+   ```
+   python3 scripts/submit.py <url> <token file> <lease_id> result/<campaign>-shard-017.json
+   ```
+
    Late results are welcome: an expired lease can still be submitted.
-5. If you cannot finish, call `release {"lease_id"}` so someone else can take it.
+7. **If you cannot finish,** call `release {"lease_id"}` so that someone else
+   can take the shard.
+
+Before handing in, check that `plan` in the json equals `plan` from `get_task`
+(otherwise the answer is `plan_mismatch`: you ran another plan) and that `rc`
+is 0. A run that stopped early has `complete: false`; hand it in anyway, the
+shard then goes to someone else.
 
 Rules worth knowing:
 

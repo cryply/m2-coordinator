@@ -8,6 +8,7 @@ VERDICT is pending (default), accepted, rejected or all.
 With --save the journals are also written to DIR as
 shard-<n>-result-<id>.tsv.gz, ready for the campaign code's own audit.
 It only reads; verdicts are set separately with set_verdict.
+URL is the service address; with or without /mcp at the end.
 Standard library only.
 """
 

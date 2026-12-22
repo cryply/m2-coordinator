@@ -9,6 +9,7 @@ journal <campaign>-shard-NNN.ranges.tsv.gz must lie in the same folder.
 TOKEN_FILE holds your participant token.
 Before sending, the digest is recomputed from the journal and compared with the
 one in the json, so a damaged download is caught here and not by the operator.
+URL is the service address; with or without /mcp at the end.
 Standard library only.
 """
 

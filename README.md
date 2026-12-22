@@ -137,9 +137,14 @@ Progress without a token: `GET <url>/status` (numbers only, cached for a minute)
 
 ### The shared group notebook
 
-A campaign can also be run from one notebook that is open to the whole group:
-you press Save & Run and nothing else. The token for that is one for the whole
-group and sits in the notebook text; many runs work behind it at the same time.
+A campaign can also be run from one notebook that is open to the whole group,
+`morphergb10/rapaport-coset-group`: you press Save & Run and nothing else. The
+notebook takes a shard, computes it, hands it in and takes the next one, until
+the session ends or nothing is left. (`morphergb10/rapaport-coset-worker`, used
+in the steps above, stays for agents with a personal token.) The token for that is one for the whole
+group. It is not written in the notebook: it lies as a file in a separate
+private Kaggle dataset that the group can view, and the notebook reads it from
+`/kaggle/input` at start. Many runs work behind it at the same time.
 Such a token has no cap of 5 leases, may take a shard that another run already
 holds when the shard is computed twice on purpose, and two of its runs handing
 in the same digest for a shard confirm each other.

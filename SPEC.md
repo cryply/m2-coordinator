@@ -148,8 +148,13 @@ Output:
 ### Shared participant (one token for a group notebook)
 
 Decided with the project lead: one notebook is open to the group with Edit
-rights, people only press Save & Run, and one token for the whole group sits in
-the notebook text. 20 to 40 independent runs work behind that token at once.
+rights, people only press Save & Run, and there is one token for the whole
+group. The token is not written in the notebook: it lies as a file in a
+separate private Kaggle dataset open to the group for viewing, and the notebook
+reads it from `/kaggle/input` at start. A copy of the notebook may be made
+public, version history keeps text forever, and replacing the token must not
+need a code change. The token never goes into this repository in any form.
+20 to 40 independent runs work behind that token at once.
 `add_participant {"nickname", "shared": true}` creates such a participant. For
 it:
 

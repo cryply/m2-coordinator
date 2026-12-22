@@ -18,8 +18,9 @@ You need three things:
 - your own Kaggle account. One person, one account: nobody else's Kaggle
   credentials are ever used or asked for;
 - membership in the CayleyPy group on Kaggle. The notebook
-  `morphergb10/rapaport-coset-worker` and the dataset with the campaign code
-  are shared with that group; without it there is nothing to run.
+  `morphergb10/rapaport-coset-worker` and the dataset with the campaign code,
+  `morphergb10/rapaport-coset-src`, are shared with that group; without it
+  there is nothing to run.
 
 The service speaks MCP over streamable HTTP at `POST <url>/mcp`. Point an MCP
 client at it with the header `Authorization: Bearer <token>`, or call it with
@@ -35,10 +36,11 @@ curl -s <url>/mcp -H "Authorization: Bearer <token>" -H 'Content-Type: applicati
    `lease_id`, `shard` (numbered from 0), `notebook`, `notebook_version`,
    `plan` and `expires_at`. Without a campaign name you get a shard of any
    active campaign.
-2. **Copy the notebook.** Copy `morphergb10/rapaport-coset-worker` to your own
-   account (Copy & Edit). Use the version named in `notebook_version`.
-3. **Set the shard.** The first line of the notebook is `SHARDS = [...]`. Put
-   your shard number there, for example `SHARDS = [17]`.
+2. **Copy the notebook** `morphergb10/rapaport-coset-worker` to your own
+   account. In the browser: Copy & Edit. For an agent with a Kaggle token
+   there is the command line way, shown below.
+3. **Set the shard.** The first line of code is `SHARDS = [...]`. Put your
+   shard number there, for example `SHARDS = [17]`.
 4. **Run it** under your account. While it runs, call
    `heartbeat {"lease_id"}` now and then: a lease lasts `lease_seconds` and can
    be extended up to three such periods in total.
@@ -59,6 +61,35 @@ curl -s <url>/mcp -H "Authorization: Bearer <token>" -H 'Content-Type: applicati
    Late results are welcome: an expired lease can still be submitted.
 7. **If you cannot finish,** call `release {"lease_id"}` so that someone else
    can take the shard.
+
+### Steps 2 to 5 from the command line
+
+```
+kaggle kernels pull morphergb10/rapaport-coset-worker -p work -m
+```
+
+In `work/kernel-metadata.json`:
+
+- set `id` and `title` to your own, `<your login>/rapaport-coset-worker-NNN`;
+- leave `dataset_sources` as it is (`morphergb10/rapaport-coset-src`);
+- set `is_private` to true and `enable_internet` to false.
+
+The code file is named in the `code_file` field of that json; after a pull it
+may be `run.py` or `<slug>.py`. Its first line of code becomes
+`SHARDS = [<shard>]`. Then:
+
+```
+kaggle kernels push -p work
+kaggle kernels status <your login>/rapaport-coset-worker-NNN
+kaggle kernels output <your login>/rapaport-coset-worker-NNN -p out
+```
+
+Repeat `status` until it says COMPLETE, then fetch the output; the two files
+are in `out/result/`.
+
+The command line always pulls the latest version of the notebook; a specific
+one cannot be chosen. `notebook_version` in the task is therefore a label that
+says which code the campaign was computed with, not something to check.
 
 Before handing in, check that `plan` in the json equals `plan` from `get_task`
 (otherwise the answer is `plan_mismatch`: you ran another plan) and that `rc`

@@ -77,7 +77,7 @@ CREATE TABLE campaign (
   shards INTEGER NOT NULL,            -- 1..256
   plan TEXT NOT NULL,                 -- plan id printed by `m2.py audit` (64 hex)
   notebook TEXT NOT NULL,             -- kaggle slug of the shared notebook
-  notebook_version INTEGER NOT NULL,
+  notebook_version INTEGER NOT NULL,   -- label: which code was used; not checked
   lease_seconds INTEGER NOT NULL DEFAULT 50400,   -- 14 h
   duplicate_every INTEGER NOT NULL DEFAULT 10,    -- every 10th shard twice
   state TEXT NOT NULL DEFAULT 'active',           -- active|paused|closed

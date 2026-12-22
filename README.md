@@ -53,19 +53,20 @@ example `nothing_to_do`, `too_many_active`, `not_your_lease`, `lease_not_held`,
 ### The digest
 
 Two runs of one shard give journals that differ byte for byte (row order
-depends on threads, masks are cut into ranges differently), but the sums per
-mask are the same. So results are compared by a digest of those sums, which
-the notebook computes and you pass on unchanged:
+depends on threads, masks are cut into ranges differently), but five sums per
+mask are the same on every machine. So results are compared by a digest of
+those sums, which the notebook computes and you pass on unchanged:
 
-- one line per mask:
-  `mask<TAB>sum_total<TAB>sum_joint<TAB>sum_inverse<TAB>sum_archive<TAB>sum_local<TAB>sum_literal<TAB>sum_nodes`;
+- per mask, five numbers: sum(total), sum(joint), sum(inverse), sum(archive)
+  and sum(local) + sum(literal); `nodes` takes no part;
+- one line per mask: `mask<TAB>` and the five numbers separated by tabs;
 - lines sorted by mask as a number, each ended by LF;
 - the digest is the SHA-256 of that text, as 64 lowercase hex characters.
 
 A complete result must carry a digest. It is your claim about the journal: the
 service does not open the journal, and the operator recomputes the digest from
-it when verifying. `canonical_digest` in `scripts/dry_run.py` shows the format
-in code.
+it when verifying. `scripts/digest.py ranges.tsv` prints the digest of a
+journal file, plain or gzip.
 
 Progress without a token: `GET <url>/status` (numbers only, cached for a minute).
 
@@ -89,7 +90,9 @@ this repository. Operator tools, all through the same `/mcp` endpoint:
 
 Verification happens outside the service: download pending results, run the
 campaign code's own audit on them, recompute each digest from the journal and
-compare it with the claimed one, then call `set_verdict`. A shard with a
+compare it with the claimed one, then call `set_verdict`.
+`scripts/check_results.py <url> <token file> <campaign> --save <dir>` does the
+download and the digest comparison for every pending result; it only reads. A shard with a
 complete result that awaits a verdict is not handed out again; rejecting the
 result frees it.
 
@@ -113,6 +116,7 @@ npx wrangler deploy
 
 `scripts/dry_run.py <url> <token file>` plays a whole campaign with two fake
 participants against a running service and removes everything it created.
+`python3 scripts/test_digest.py` checks the digest code.
 
 ## Layout
 

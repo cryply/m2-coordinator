@@ -19,6 +19,8 @@ import time
 import urllib.error
 import urllib.request
 
+from digest import canonical_digest
+
 CAMPAIGN = "dryrun-n15"
 NICKNAMES = ("dryrun-a", "dryrun-b")
 PLAN = hashlib.sha256(b"dryrun").hexdigest()
@@ -104,22 +106,9 @@ def journal(text):
     return gzip.compress(text.encode(), mtime=0)
 
 
-def canonical_digest(sums):
-    """The digest duplicates are compared by.
-
-    `sums` maps a mask to its seven per-mask sums (total, joint, inverse,
-    archive, local, literal, nodes). The text is one line per mask,
-    "mask<TAB>total<TAB>...<TAB>nodes<LF>", masks in numeric order; the digest
-    is its SHA-256. Two runs of a shard agree on these sums even when their
-    journals differ byte for byte.
-    """
-    lines = ["\t".join(str(n) for n in (mask,) + tuple(sums[mask])) + "\n" for mask in sorted(sums)]
-    return hashlib.sha256("".join(lines).encode()).hexdigest()
-
-
 def digest_for(shard):
     """Made-up sums for a shard; the same shard always gives the same digest."""
-    return canonical_digest({mask: [shard * 7 + mask + k for k in range(7)] for mask in (10, 9, 300)})
+    return canonical_digest({mask: [shard * 7 + mask + k for k in range(5)] for mask in (10, 9, 300)})
 
 
 def submission(lease, data, digest=None, complete=True):

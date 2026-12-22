@@ -1,6 +1,6 @@
 # m2-coordinator: task coordinator for distributed Rapaport M2 runs
 
-Status: draft 3, 2026-12-21. Milestones 1 to 4 are built; decisions taken while
+Status: draft 4, 2026-12-22. Milestones 1 to 4 are built; decisions taken while
 building are folded in below.
 
 ## 1. Purpose
@@ -185,20 +185,25 @@ both stay `pending` and the shard is flagged in `status`.
 ### The digest
 
 Two runs of the same shard do not produce byte-identical journals: the order
-of rows depends on threads, and masks are cut into ranges differently. What is
-deterministic is the sum per mask of the seven numeric columns (total, joint,
-inverse, archive, local, literal, nodes). The notebook therefore computes a
-canonical digest and passes it in `digest`:
+of rows depends on threads, and masks are cut into ranges differently. The
+fields of `ranges.tsv` are, in order: mask, first, stop, total, joint, inverse,
+archive, local, literal, nodes. Checked on the same shards with different
+thread counts and CPUs, what is deterministic per mask is five numbers:
+sum(total), sum(joint), sum(inverse), sum(archive) and sum(local) + sum(literal).
+local and literal on their own differ between machines, and so does nodes;
+nodes takes no part. The notebook computes a canonical digest from the five
+numbers and passes it in `digest`:
 
 - one line per mask:
-  `mask<TAB>sum_total<TAB>sum_joint<TAB>sum_inverse<TAB>sum_archive<TAB>sum_local<TAB>sum_literal<TAB>sum_nodes`;
+  `mask<TAB>sum_total<TAB>sum_joint<TAB>sum_inverse<TAB>sum_archive<TAB>sum_local_plus_literal`;
 - lines sorted by mask as a number, each ended by LF;
 - `digest` is the SHA-256 of that text, as lowercase hex.
 
 Duplicates are compared by `digest` only. The SHA-256 of the journal file is
 still stored, but takes no part in the comparison. The digest is a claim by
 the participant: the coordinator does not parse the journal, and the operator
-recomputes the digest from the stored journal during verification.
+recomputes the digest from the stored journal during verification
+(`scripts/digest.py`, `scripts/check_results.py`).
 
 ### status (participant or operator)
 

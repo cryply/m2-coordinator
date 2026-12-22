@@ -24,11 +24,15 @@ COLUMNS = ("mask", "first", "stop", "total", "joint", "inverse", "archive", "loc
 
 
 def sums_from_ranges(text):
-    """Maps each mask to its five canonical sums. A header line is skipped."""
+    """Maps each mask to its five canonical sums.
+
+    The first line of a journal is its header ("M2_BUCKETS_V3 ..." with the
+    run parameters, no tabs) and is skipped; every other line is a row.
+    """
     sums = {}
     for number, line in enumerate(text.splitlines(), 1):
         fields = line.split("\t")
-        if not line.strip() or fields[0] == COLUMNS[0]:
+        if not line.strip() or (number == 1 and len(fields) == 1):
             continue
         if len(fields) != len(COLUMNS):
             raise ValueError("line %d: %d fields, expected %d" % (number, len(fields), len(COLUMNS)))

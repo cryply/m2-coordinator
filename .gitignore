@@ -13,3 +13,9 @@ dist
 ### Local agent notes, not for the repository ###
 CLAUDE.md
 START.md
+
+### Real run results for local checks, never committed ###
+testdata-local/
+
+### Python ###
+__pycache__/

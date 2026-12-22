@@ -15,7 +15,7 @@ mod usecase;
 
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use usecase::{agent, operator, Caller, Outcome};
+use usecase::Caller;
 use worker::*;
 
 /// Largest accepted request body: a 4 MB journal as base64 plus the JSON around it.
@@ -103,8 +103,11 @@ impl Coordinator {
         if token::matches(presented, &self.env.secret("ADMIN_TOKEN")?.to_string()) {
             return Ok(Some(Caller::Operator));
         }
-        let id = participant::id_by_token(&self.sql, &token::sha256_hex(presented))?;
-        Ok(id.map(Caller::Participant))
+        let found = participant::by_token(&self.sql, &token::sha256_hex(presented))?;
+        Ok(found.map(|(id, shared)| match shared {
+            true => Caller::Shared(id),
+            false => Caller::Participant(id),
+        }))
     }
 
     fn public_status(&self) -> Result<Value> {
@@ -140,44 +143,16 @@ impl Coordinator {
             "ping" => rpc::result(id, json!({})),
             "tools/list" => rpc::result(id, json!({"tools": tools::list(caller)})),
             "tools/call" => match serde_json::from_value::<rpc::ToolCall>(call.params) {
-                Ok(tool) => match self.call(caller, &tool.name, tool.arguments)? {
-                    Some(outcome) => rpc::tool(id, outcome),
-                    None => rpc::error(id, rpc::INVALID_PARAMS, "unknown tool"),
-                },
+                Ok(tool) => {
+                    match usecase::call(&self.sql, caller, &tool.name, tool.arguments, now())? {
+                        Some(outcome) => rpc::tool(id, outcome),
+                        None => rpc::error(id, rpc::INVALID_PARAMS, "unknown tool"),
+                    }
+                }
                 Err(_) => rpc::error(id, rpc::INVALID_PARAMS, "invalid params"),
             },
             _ => rpc::error(id, rpc::METHOD_NOT_FOUND, "method not found"),
         })
-    }
-
-    /// Runs a tool the caller is allowed to use; `None` if there is no such tool for them.
-    fn call(&self, caller: Caller, name: &str, arguments: Value) -> Result<Option<Outcome>> {
-        let (db, now) = (&self.sql, now());
-        Ok(Some(match (caller, name) {
-            (_, "status") => usecase::status(db, caller, arguments, now)?,
-            (Caller::Operator, "add_participant") => operator::add_participant(db, arguments, now)?,
-            (Caller::Operator, "create_campaign") => operator::create_campaign(db, arguments, now)?,
-            (Caller::Participant(id), "get_task") => agent::get_task(db, id, arguments, now)?,
-            (Caller::Participant(id), "heartbeat") => agent::heartbeat(db, id, arguments, now)?,
-            (Caller::Participant(id), "release") => agent::release(db, id, arguments, now)?,
-            (Caller::Participant(id), "submit_result") => {
-                agent::submit_result(db, id, arguments, now)?
-            }
-            (Caller::Operator, "revoke_participant") => {
-                operator::revoke_participant(db, arguments)?
-            }
-            (Caller::Operator, "set_campaign_state") => {
-                operator::set_campaign_state(db, arguments)?
-            }
-            (Caller::Operator, "list_results") => operator::list_results(db, arguments)?,
-            (Caller::Operator, "get_result") => operator::get_result(db, arguments)?,
-            (Caller::Operator, "set_verdict") => operator::set_verdict(db, arguments)?,
-            (Caller::Operator, "delete_campaign") => operator::delete_campaign(db, arguments)?,
-            (Caller::Operator, "delete_participant") => {
-                operator::delete_participant(db, arguments)?
-            }
-            _ => return Ok(None),
-        }))
     }
 }
 

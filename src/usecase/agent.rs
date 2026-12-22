@@ -13,15 +13,29 @@ use worker::Result;
 /// Kaggle allows five CPU sessions per account.
 const MAX_HELD: u32 = 5;
 
+/// Longest runner label.
+const MAX_RUNNER: usize = 64;
+
 #[derive(Deserialize)]
 struct LeaseArgs {
     lease_id: i64,
 }
 
-pub fn get_task(db: &impl Db, participant_id: i64, arguments: Value, now: i64) -> Result<Outcome> {
+/// Hands out a shard. A shared participant stands for many independent runs: it has
+/// no five-lease cap and may hold one shard twice when the shard is wanted twice.
+pub fn get_task(
+    db: &impl Db,
+    participant_id: i64,
+    shared: bool,
+    arguments: Value,
+    now: i64,
+) -> Result<Outcome> {
     #[derive(Default, Deserialize)]
     struct Args {
         campaign: Option<String>,
+        /// Free-form label of the run; the only way to tell runs behind one token apart.
+        #[serde(default)]
+        runner: String,
     }
     let args = if arguments.is_null() {
         Args::default()
@@ -30,19 +44,28 @@ pub fn get_task(db: &impl Db, participant_id: i64, arguments: Value, now: i64) -
     } else {
         return Ok(Err("invalid_arguments"));
     };
+    if args.runner.chars().count() > MAX_RUNNER || args.runner.chars().any(char::is_control) {
+        return Ok(Err("invalid_runner"));
+    }
     lease::sweep(db, now)?;
-    if lease::held_count(db, participant_id)? >= MAX_HELD {
+    if !shared && lease::held_count(db, participant_id)? >= MAX_HELD {
         return Ok(Err("too_many_active"));
     }
-    let Some(task) = Task::next(db, args.campaign.as_deref(), participant_id)? else {
+    let not_for = (!shared).then_some(participant_id);
+    let Some(task) = Task::next(db, args.campaign.as_deref(), not_for)? else {
         return Ok(Err("nothing_to_do"));
     };
+    // The pool rule already keeps live leases at two per shard; this is the stated cap.
+    if shared && lease::held_in(db, participant_id, task.campaign_id)? >= 2 * task.shards {
+        return Ok(Err("too_many_active"));
+    }
     let expires_at = now + task.lease_seconds;
     let lease_id = lease::insert(
         db,
         task.campaign_id,
         task.shard,
         participant_id,
+        &args.runner,
         now,
         expires_at,
     )?;
@@ -91,11 +114,13 @@ pub fn release(db: &impl Db, participant_id: i64, arguments: Value, now: i64) ->
     Ok(Ok(json!({"lease_id": id, "released": true})))
 }
 
-/// Stores a journal for a held or expired lease. Equal digests from two participants
-/// for the same shard are accepted at once; the journal bytes may differ.
+/// Stores a journal for a held or expired lease. Equal digests for the same shard from
+/// two participants, or from two leases of a shared participant, are accepted at once;
+/// the journal bytes may differ.
 pub fn submit_result(
     db: &impl Db,
     participant_id: i64,
+    shared: bool,
     arguments: Value,
     now: i64,
 ) -> Result<Outcome> {
@@ -163,7 +188,15 @@ pub fn submit_result(
     lease::set_state(db, args.lease_id, "submitted")?;
 
     let twins = if args.complete {
-        result::twins(db, found.campaign_id, found.shard, &digest, participant_id)?
+        result::twins(
+            db,
+            result_id,
+            found.campaign_id,
+            found.shard,
+            &digest,
+            participant_id,
+            shared,
+        )?
     } else {
         Vec::new()
     };

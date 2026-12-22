@@ -31,7 +31,7 @@ pub struct Found {
     pub verdict: String,
 }
 
-/// Another participant's complete result for the same shard with the same digest.
+/// Another complete result for the same shard with the same digest.
 #[derive(Deserialize)]
 pub struct Twin {
     pub id: i64,
@@ -132,22 +132,30 @@ pub fn set_verdict(db: &impl Db, id: i64, verdict: &str) -> Result<()> {
     )
 }
 
+/// Results that confirm result `id`: same shard, same digest, complete, not rejected.
+/// Normally they must come from another participant; with `any_participant` another
+/// lease is enough, which is how the runs behind one shared token confirm each other.
 pub fn twins(
     db: &impl Db,
+    id: i64,
     campaign_id: i64,
     shard: u32,
     digest: &str,
     participant_id: i64,
+    any_participant: bool,
 ) -> Result<Vec<Twin>> {
     db.rows(
         "SELECT r.id AS id, r.verdict AS verdict
          FROM result r JOIN lease l ON l.id = r.lease_id
          WHERE l.campaign_id = ? AND l.shard = ? AND r.digest = ? AND r.complete = 1
-           AND r.verdict != 'rejected' AND l.participant_id != ?",
+           AND r.verdict != 'rejected' AND r.id != ?
+           AND (? = 1 OR l.participant_id != ?)",
         vec![
             campaign_id.into(),
             i64::from(shard).into(),
             digest.into(),
+            id.into(),
+            i64::from(any_participant).into(),
             participant_id.into(),
         ],
     )

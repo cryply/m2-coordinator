@@ -7,6 +7,9 @@ use worker::Result;
 #[derive(Deserialize)]
 pub struct New {
     pub nickname: String,
+    /// One token for many independent runs, as in a notebook shared with a group.
+    #[serde(default)]
+    pub shared: bool,
 }
 
 impl New {
@@ -32,10 +35,16 @@ pub fn exists(db: &impl Db, nickname: &str) -> Result<bool> {
     Ok(found.is_some())
 }
 
-pub fn insert(db: &impl Db, nickname: &str, token_sha256: &str, now: i64) -> Result<()> {
+pub fn insert(db: &impl Db, new: &New, token_sha256: &str, now: i64) -> Result<()> {
     db.run(
-        "INSERT INTO participant (nickname, token_sha256, created_at) VALUES (?, ?, ?)",
-        vec![nickname.into(), token_sha256.into(), now.into()],
+        "INSERT INTO participant (nickname, token_sha256, shared, created_at)
+         VALUES (?, ?, ?, ?)",
+        vec![
+            new.nickname.as_str().into(),
+            token_sha256.into(),
+            i64::from(new.shared).into(),
+            now.into(),
+        ],
     )
 }
 
@@ -65,13 +74,19 @@ pub fn delete(db: &impl Db, id: i64) -> Result<()> {
     db.run("DELETE FROM participant WHERE id = ?", vec![id.into()])
 }
 
-/// The participant that owns this token hash, unless revoked.
-pub fn id_by_token(db: &impl Db, token_sha256: &str) -> Result<Option<i64>> {
-    let found: Option<Id> = db.first(
-        "SELECT id FROM participant WHERE token_sha256 = ? AND revoked = 0",
+/// The id and the shared flag of the participant that owns this token hash,
+/// unless revoked.
+pub fn by_token(db: &impl Db, token_sha256: &str) -> Result<Option<(i64, bool)>> {
+    #[derive(Deserialize)]
+    struct Row {
+        id: i64,
+        shared: u8,
+    }
+    let found: Option<Row> = db.first(
+        "SELECT id, shared FROM participant WHERE token_sha256 = ? AND revoked = 0",
         vec![token_sha256.into()],
     )?;
-    Ok(found.map(|row| row.id))
+    Ok(found.map(|row| (row.id, row.shared == 1)))
 }
 
 #[cfg(test)]
@@ -81,6 +96,7 @@ mod tests {
     fn valid(nickname: &str) -> bool {
         New {
             nickname: nickname.into(),
+            shared: false,
         }
         .is_valid()
     }

@@ -65,11 +65,20 @@ pub const TABLES: [&str; 6] = [
     )",
 ];
 
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 7] = [
     // What the participant says the journal sums to; duplicates are compared by it.
     "ALTER TABLE result ADD COLUMN digest TEXT NOT NULL DEFAULT ''",
     // It holds the plan id printed by the campaign code, not a file hash.
     "ALTER TABLE campaign RENAME COLUMN plan_sha256 TO plan",
+    // One token used by many independent runs of a shared notebook.
+    "ALTER TABLE participant ADD COLUMN shared INTEGER NOT NULL DEFAULT 0",
+    // A free-form label of the run that took the lease.
+    "ALTER TABLE lease ADD COLUMN runner TEXT NOT NULL DEFAULT ''",
+    // Every tool call looks up leases by shard, by state and by participant; without
+    // these each call would read the whole table and eat the daily row-read allowance.
+    "CREATE INDEX lease_by_shard ON lease (campaign_id, shard)",
+    "CREATE INDEX lease_by_state ON lease (state, expires_at)",
+    "CREATE INDEX lease_by_participant ON lease (participant_id)",
 ];
 
 /// Brings the database to the current layout; safe to run on every start.

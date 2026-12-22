@@ -1,6 +1,6 @@
 # m2-coordinator: task coordinator for distributed Rapaport M2 runs
 
-Status: draft 4, 2026-12-22. Milestones 1 to 4 are built; decisions taken while
+Status: draft 5, 2026-12-22. Milestones 1 to 4 are built; decisions taken while
 building are folded in below.
 
 ## 1. Purpose
@@ -145,6 +145,39 @@ Output:
  "expires_at": 1798000000}
 ```
 
+### Shared participant (one token for a group notebook)
+
+Decided with the project lead: one notebook is open to the group with Edit
+rights, people only press Save & Run, and one token for the whole group sits in
+the notebook text. 20 to 40 independent runs work behind that token at once.
+`add_participant {"nickname", "shared": true}` creates such a participant. For
+it:
+
+- there is no cap of 5 held leases; the cap is 2 x shards held leases per
+  campaign (the pool rule already keeps live leases at two per shard);
+- the rule "not a shard this participant already holds or has submitted" does
+  not apply: a run gets any shard that is still short
+  (`accepted + live leases + complete results awaiting a verdict < wanted`),
+  so the token may hold and hand in a duplicated shard twice;
+- duplicates are confirmed by the digests of two different leases of the same
+  shard, whoever holds them; for normal participants the two results must
+  still come from two different participants;
+- the rate limit is 600 calls per minute instead of 60.
+
+`get_task` takes an optional `runner`, a free-form label of the run of at most
+64 characters, stored with the lease. It is the only way to tell the runs
+behind one token apart; `status` shows the operator the leases counted per
+runner.
+
+Accepted risks. The token is visible to everyone in the group (176 people at
+the time of the decision). It can call only get_task, heartbeat, release,
+submit_result and status; a test checks that every operator tool is refused
+for it. Behind one token any run can extend, release or hand in another run's
+lease, since lease ids are plain numbers. Two results from one token are no
+longer two independent parties, so matching digests prove less than between
+normal participants; the operator's recomputation of the digest from the
+journal stays the real check.
+
 ### heartbeat (participant)
 
 Input: `{"lease_id": 123}`. Extends `expires_at` to now + lease_seconds, but
@@ -214,7 +247,8 @@ participant.
 
 ### Operator tools (admin token only)
 
-- `add_participant {"nickname"}` -> returns the token once.
+- `add_participant {"nickname", "shared"}` -> returns the token once;
+  `shared: true` makes a group participant (section 6).
 - `revoke_participant {"nickname"}`.
 - `create_campaign {...columns of campaign...}` -> creates the shard rows and
   marks every `duplicate_every`-th shard, chosen at random, with wanted = 2.
@@ -258,7 +292,8 @@ digest is recomputed from the journal and compared with the claimed one.
 - No outbound requests from the Worker at all.
 - Size cap on every request body; reject before reading when Content-Length is
   over the cap.
-- Per-token rate limit kept in the DO: 60 calls per minute, counted in memory
+- Per-token rate limit kept in the DO: 60 calls per minute (600 for a shared
+  token), counted in memory
   (HTTP 429 when passed).
 - The public `GET /status` answer is cached in memory for 60 seconds.
 - Tokens are 32 random bytes, base64url. Stored only as SHA-256.

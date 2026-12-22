@@ -48,12 +48,41 @@ pub fn held_count(db: &impl Db, participant_id: i64) -> Result<u32> {
     Ok(row.map_or(0, |row| row.n))
 }
 
+/// How many leases a participant holds in one campaign.
+pub fn held_in(db: &impl Db, participant_id: i64, campaign_id: i64) -> Result<u32> {
+    let row: Option<Count> = db.first(
+        "SELECT count(*) AS n FROM lease
+         WHERE participant_id = ? AND campaign_id = ? AND state = 'held'",
+        vec![participant_id.into(), campaign_id.into()],
+    )?;
+    Ok(row.map_or(0, |row| row.n))
+}
+
+/// Leases of a campaign counted per runner label.
+#[derive(Deserialize, Serialize)]
+pub struct Runner {
+    pub runner: String,
+    pub leases: u32,
+    pub held: u32,
+    pub submitted: u32,
+}
+
+pub fn runners(db: &impl Db, campaign_id: i64) -> Result<Vec<Runner>> {
+    db.rows(
+        "SELECT runner, count(*) AS leases,
+                sum(state = 'held') AS held, sum(state = 'submitted') AS submitted
+         FROM lease WHERE campaign_id = ? GROUP BY runner ORDER BY runner",
+        vec![campaign_id.into()],
+    )
+}
+
 /// Inserts a held lease and returns its id.
 pub fn insert(
     db: &impl Db,
     campaign_id: i64,
     shard: u32,
     participant_id: i64,
+    runner: &str,
     now: i64,
     expires_at: i64,
 ) -> Result<i64> {
@@ -62,12 +91,14 @@ pub fn insert(
         id: i64,
     }
     let row: Option<Id> = db.first(
-        "INSERT INTO lease (campaign_id, shard, participant_id, taken_at, expires_at, state)
-         VALUES (?, ?, ?, ?, ?, 'held') RETURNING id",
+        "INSERT INTO lease
+            (campaign_id, shard, participant_id, runner, taken_at, expires_at, state)
+         VALUES (?, ?, ?, ?, ?, ?, 'held') RETURNING id",
         vec![
             campaign_id.into(),
             i64::from(shard).into(),
             participant_id.into(),
+            runner.into(),
             now.into(),
             expires_at.into(),
         ],

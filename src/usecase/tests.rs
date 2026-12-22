@@ -31,7 +31,7 @@ fn setup(shards: u32, duplicate_every: u32) -> Memory {
 }
 
 fn take(db: &Memory, participant: i64, now: i64) -> super::Outcome {
-    agent::get_task(db, participant, Value::Null, now).unwrap()
+    agent::get_task(db, participant, false, Value::Null, now).unwrap()
 }
 
 fn shard_of(outcome: super::Outcome) -> u64 {
@@ -45,11 +45,11 @@ fn token_identifies_participant() {
         .unwrap()
         .unwrap();
     let hash = token::sha256_hex(out["token"].as_str().unwrap());
-    assert_eq!(participant::id_by_token(&db, &hash).unwrap(), Some(1));
-    assert_eq!(participant::id_by_token(&db, "nope").unwrap(), None);
+    assert_eq!(participant::by_token(&db, &hash).unwrap(), Some((1, false)));
+    assert_eq!(participant::by_token(&db, "nope").unwrap(), None);
     db.run("UPDATE participant SET revoked = 1", vec![])
         .unwrap();
-    assert_eq!(participant::id_by_token(&db, &hash).unwrap(), None);
+    assert_eq!(participant::by_token(&db, &hash).unwrap(), None);
     let again = operator::add_participant(&db, json!({"nickname": "a"}), T0).unwrap();
     assert_eq!(again, Err("nickname_taken"));
 }
@@ -127,7 +127,7 @@ fn released_shard_returns_to_the_pool() {
 #[test]
 fn only_active_and_named_campaigns_give_tasks() {
     let db = setup(1, 0);
-    let named = |name: &str| agent::get_task(&db, 1, json!({"campaign": name}), T0).unwrap();
+    let named = |name: &str| agent::get_task(&db, 1, false, json!({"campaign": name}), T0).unwrap();
     assert_eq!(named("other"), Err("nothing_to_do"));
     db.run("UPDATE campaign SET state = 'paused'", vec![])
         .unwrap();
@@ -206,7 +206,7 @@ fn submit(
     if !sums.is_empty() {
         args["digest"] = digest(sums).into();
     }
-    agent::submit_result(db, who, args, T0 + 1).unwrap()
+    agent::submit_result(db, who, false, args, T0 + 1).unwrap()
 }
 
 fn counts(db: &Memory) -> Value {
@@ -230,7 +230,8 @@ fn submit_checks_come_before_storing() {
             .extend(patch.as_object().unwrap().clone());
         args
     };
-    let try_as = |who: i64, patch: Value| agent::submit_result(&db, who, with(patch), T0).unwrap();
+    let try_as =
+        |who: i64, patch: Value| agent::submit_result(&db, who, false, with(patch), T0).unwrap();
     assert_eq!(try_as(2, json!({})), Err("not_your_lease"));
     assert_eq!(
         try_as(1, json!({"plan_sha256": "1".repeat(64)})),
@@ -288,7 +289,7 @@ fn late_result_is_welcome_but_released_lease_is_closed() {
         "lease_id": late["lease_id"], "plan": "0".repeat(64), "complete": true,
         "assigned": "1", "journal_gz_base64": gz(1, 10), "digest": digest("s"),
     });
-    agent::submit_result(&db, 1, args, T0 + 500)
+    agent::submit_result(&db, 1, false, args, T0 + 500)
         .unwrap()
         .unwrap();
     let gone = take(&db, 2, T0 + 500).unwrap();
@@ -421,4 +422,231 @@ fn cleanup_removes_a_closed_campaign_and_then_its_participants() {
         .first("SELECT count(*) AS n FROM participant", vec![])
         .unwrap();
     assert_eq!(left.unwrap().n, 1);
+}
+
+const OPERATOR_TOOLS: [&str; 9] = [
+    "add_participant",
+    "revoke_participant",
+    "delete_participant",
+    "create_campaign",
+    "set_campaign_state",
+    "delete_campaign",
+    "list_results",
+    "get_result",
+    "set_verdict",
+];
+
+/// Adds the group participant behind one shared token; its id is 3.
+fn add_group(db: &Memory) {
+    let added = operator::add_participant(db, json!({"nickname": "group", "shared": true}), T0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(added["shared"], true);
+    let hash = token::sha256_hex(added["token"].as_str().unwrap());
+    assert_eq!(participant::by_token(db, &hash).unwrap(), Some((3, true)));
+}
+
+const GROUP: i64 = 3;
+
+/// One run behind the shared token takes a shard under a runner label.
+fn run_takes(db: &Memory, runner: &str) -> Value {
+    agent::get_task(db, GROUP, true, json!({"runner": runner}), T0)
+        .unwrap()
+        .unwrap()
+}
+
+fn run_submits(db: &Memory, lease: &Value, journal: &str, sums: &str) -> Value {
+    let args = json!({
+        "lease_id": lease["lease_id"], "plan": "0".repeat(64), "complete": true,
+        "assigned": "1", "journal_gz_base64": journal, "digest": digest(sums),
+    });
+    agent::submit_result(db, GROUP, true, args, T0 + 1)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn a_participant_token_reaches_no_operator_tool() {
+    let db = setup(2, 0);
+    add_group(&db);
+    for caller in [Caller::Participant(1), Caller::Shared(GROUP)] {
+        for tool in OPERATOR_TOOLS {
+            let args = json!({"nickname": "a", "campaign": "c", "state": "closed", "result_id": 1,
+                "verdict": "accepted"});
+            let outcome = super::call(&db, caller, tool, args, T0).unwrap();
+            assert_eq!(outcome, None, "{tool} as {caller:?}");
+        }
+        let listed = crate::tools::list(caller);
+        let names: Vec<&str> = listed.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert!(OPERATOR_TOOLS.iter().all(|tool| !names.contains(tool)));
+        for tool in names {
+            let outcome = super::call(&db, caller, tool, json!({"campaign": "c"}), T0).unwrap();
+            assert!(outcome.is_some(), "{tool} as {caller:?}");
+        }
+    }
+    // Nothing was revoked, closed or deleted on the way.
+    assert_eq!(counts(&db)["total"], 2);
+    assert!(participant::find(&db, "a")
+        .unwrap()
+        .is_some_and(|p| p.revoked == 0));
+    for tool in OPERATOR_TOOLS {
+        let outcome = super::call(&db, Caller::Operator, tool, json!({}), T0).unwrap();
+        assert!(outcome.is_some(), "{tool} as operator");
+    }
+}
+
+#[test]
+fn two_runs_behind_a_shared_token_confirm_a_duplicated_shard() {
+    let db = setup(1, 1);
+    add_group(&db);
+    let (first, second) = (run_takes(&db, "run-1"), run_takes(&db, "run-2"));
+    assert_eq!(
+        (first["shard"].as_u64(), second["shard"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert_ne!(first["lease_id"], second["lease_id"]);
+    let nothing = agent::get_task(&db, GROUP, true, Value::Null, T0).unwrap();
+    assert_eq!(nothing, Err("nothing_to_do"));
+    assert_eq!(
+        run_submits(&db, &first, &gz(1, 10), "s")["verdict"],
+        "pending"
+    );
+    assert_eq!(
+        run_submits(&db, &second, &gz(2, 10), "s")["verdict"],
+        "accepted"
+    );
+    assert_eq!(counts(&db)["accepted"], 1);
+    let listed = operator::list_results(&db, json!({"campaign": "c", "verdict": "accepted"}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed["results"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn different_digests_behind_a_shared_token_conflict() {
+    let db = setup(1, 1);
+    add_group(&db);
+    let (first, second) = (run_takes(&db, "run-1"), run_takes(&db, "run-2"));
+    run_submits(&db, &first, &gz(1, 10), "s");
+    assert_eq!(
+        run_submits(&db, &second, &gz(1, 10), "t")["verdict"],
+        "pending"
+    );
+    assert_eq!(counts(&db)["conflicting"], 1);
+    // Both results wait for the operator, so the shard is not handed out a third time.
+    let nothing = agent::get_task(&db, GROUP, true, Value::Null, T0 + 2).unwrap();
+    assert_eq!(nothing, Err("nothing_to_do"));
+}
+
+#[test]
+fn a_shared_token_is_not_capped_at_five_but_a_normal_one_still_is() {
+    let db = setup(8, 0);
+    add_group(&db);
+    let mut shards: Vec<u64> = (0..8)
+        .map(|n| {
+            run_takes(&db, &format!("run-{n}"))["shard"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    shards.sort_unstable();
+    // Wanted once each: eight runs get eight different shards, the ninth gets none.
+    assert_eq!(shards, (0..8).collect::<Vec<u64>>());
+    let ninth = agent::get_task(&db, GROUP, true, Value::Null, T0).unwrap();
+    assert_eq!(ninth, Err("nothing_to_do"));
+
+    let db = setup(8, 0);
+    for _ in 0..5 {
+        take(&db, 1, T0).unwrap();
+    }
+    assert_eq!(take(&db, 1, T0), Err("too_many_active"));
+}
+
+#[test]
+fn a_submitted_shard_wanted_once_is_not_given_to_another_run() {
+    let db = setup(1, 0);
+    add_group(&db);
+    let lease = run_takes(&db, "run-1");
+    run_submits(&db, &lease, &gz(1, 10), "s");
+    let again = agent::get_task(&db, GROUP, true, Value::Null, T0 + 2).unwrap();
+    assert_eq!(again, Err("nothing_to_do"));
+}
+
+#[test]
+fn shared_cap_is_twice_the_shards_of_the_campaign() {
+    let db = setup(2, 0);
+    add_group(&db);
+    // Four held leases put in by hand: the pool rule alone would never allow them.
+    for _ in 0..4 {
+        db.run(
+            "INSERT INTO lease (campaign_id, shard, participant_id, taken_at, expires_at, state)
+             VALUES (1, 7, 3, 0, 9999999999, 'held')",
+            vec![],
+        )
+        .unwrap();
+    }
+    let refused = agent::get_task(&db, GROUP, true, Value::Null, T0).unwrap();
+    assert_eq!(refused, Err("too_many_active"));
+}
+
+#[test]
+fn runner_labels_are_kept_and_counted_for_the_operator() {
+    let db = setup(3, 0);
+    add_group(&db);
+    let lease = run_takes(&db, "kaggle-run-1");
+    run_takes(&db, "kaggle-run-1");
+    run_takes(&db, "kaggle-run-2");
+    run_submits(&db, &lease, &gz(1, 10), "s");
+    let seen = status(&db, Caller::Operator, json!({"campaign": "c"}), T0 + 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        seen["runners"],
+        json!([
+            {"runner": "kaggle-run-1", "leases": 2, "held": 1, "submitted": 1},
+            {"runner": "kaggle-run-2", "leases": 1, "held": 1, "submitted": 0},
+        ])
+    );
+    let mine = status(&db, Caller::Shared(GROUP), json!({"campaign": "c"}), T0 + 1)
+        .unwrap()
+        .unwrap();
+    assert!(mine.get("runners").is_none());
+    assert_eq!(mine["my_leases"].as_array().unwrap().len(), 2);
+    let long = agent::get_task(&db, GROUP, true, json!({"runner": "x".repeat(65)}), T0).unwrap();
+    assert_eq!(long, Err("invalid_runner"));
+    let odd = agent::get_task(&db, GROUP, true, json!({"runner": "a\nb"}), T0).unwrap();
+    assert_eq!(odd, Err("invalid_runner"));
+}
+
+#[test]
+fn a_shared_and_a_normal_participant_confirm_each_other() {
+    let db = setup(1, 1);
+    add_group(&db);
+    let mine = take(&db, 1, T0).unwrap();
+    let theirs = run_takes(&db, "run-1");
+    submit(&db, 1, &mine, &gz(1, 10), "s", true).unwrap();
+    assert_eq!(
+        run_submits(&db, &theirs, &gz(2, 10), "s")["verdict"],
+        "accepted"
+    );
+    assert_eq!(counts(&db)["accepted"], 1);
+}
+
+#[test]
+fn campaign_lease_time_is_set_at_creation() {
+    let db = Memory::new();
+    operator::add_participant(&db, json!({"nickname": "a"}), T0)
+        .unwrap()
+        .unwrap();
+    operator::create_campaign(
+        &db,
+        json!({
+            "name": "short", "size": 15, "budget": 1, "shards": 1, "plan": "0".repeat(64),
+            "notebook": "owner/nb", "notebook_version": 1, "lease_seconds": 1800,
+        }),
+        T0,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(take(&db, 1, T0).unwrap()["expires_at"], T0 + 1800);
 }

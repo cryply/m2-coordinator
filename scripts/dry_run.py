@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Dry run of the coordinator: two fake participants, one 16-shard campaign.
+"""Dry run of the coordinator: two fake participants on a 16-shard campaign, then
+seven runs behind one shared token on a 4-shard campaign.
 
 Usage: dry_run.py URL TOKEN_FILE
 
-URL is the service root, for example http://localhost:8787.
+URL is the service address, for example http://localhost:8787; a trailing
+/mcp is accepted and ignored.
 TOKEN_FILE holds the operator token, either bare or as an ADMIN_TOKEN=... line.
 Everything the run creates is deleted at the end, also after a failure.
 Standard library only.
@@ -23,17 +25,26 @@ from digest import canonical_digest
 
 CAMPAIGN = "dryrun-n15"
 NICKNAMES = ("dryrun-a", "dryrun-b")
+# The second part: one shared token used by several independent runs.
+GROUP_CAMPAIGN = "dryrun-shared"
+GROUP = "dryrun-group"
 PLAN = hashlib.sha256(b"dryrun").hexdigest()
 MAX_JOURNAL = 4 * 1024 * 1024
 # Without a campaign name get_task serves any active campaign, also a real one.
 ONLY = {"campaign": CAMPAIGN}
 
 
+def service_root(url):
+    """The service address without a trailing slash or /mcp, so both forms work."""
+    url = url.rstrip("/")
+    return url[: -len("/mcp")] if url.endswith("/mcp") else url
+
+
 class Client:
-    """One caller: a base URL and a bearer token."""
+    """One caller: the service address and a bearer token."""
 
     def __init__(self, url, token):
-        self.url = url.rstrip("/") + "/mcp"
+        self.url = service_root(url) + "/mcp"
         self.token = token
         self.calls = 0
 
@@ -130,10 +141,12 @@ def counts(operator):
 
 def cleanup(operator):
     """Removes whatever a run left behind; safe to call when nothing exists."""
-    steps = [("revoke_participant", {"nickname": nickname}) for nickname in NICKNAMES]
-    steps.append(("set_campaign_state", {"campaign": CAMPAIGN, "state": "closed"}))
-    steps.append(("delete_campaign", {"campaign": CAMPAIGN}))
-    steps += [("delete_participant", {"nickname": nickname}) for nickname in NICKNAMES]
+    people = NICKNAMES + (GROUP,)
+    steps = [("revoke_participant", {"nickname": nickname}) for nickname in people]
+    for campaign in (CAMPAIGN, GROUP_CAMPAIGN):
+        steps.append(("set_campaign_state", {"campaign": campaign, "state": "closed"}))
+        steps.append(("delete_campaign", {"campaign": campaign}))
+    steps += [("delete_participant", {"nickname": nickname}) for nickname in people]
     for name, arguments in steps:
         outcome = operator.tool(name, arguments)
         # Nothing to remove is fine; any other refusal is worth seeing.
@@ -250,12 +263,80 @@ def run(url, operator):
     check(final == expected, "status after verdicts: 15 accepted, 1 free again")
 
     anonymous = urllib.request.Request(
-        url.rstrip("/") + "/status", headers={"User-Agent": "m2-dry-run/1"}
+        service_root(url) + "/status", headers={"User-Agent": "m2-dry-run/1"}
     )
     with urllib.request.urlopen(anonymous, timeout=30) as response:
         public = json.loads(response.read())
     check("campaigns" in public and "dryrun-a" not in json.dumps(public),
           "public status answers without a token and shows no nicknames")
+
+
+def run_shared(url, operator):
+    """Seven runs behind one shared token work through a 4-shard campaign."""
+    created = operator.tool(
+        "create_campaign",
+        {
+            "name": GROUP_CAMPAIGN, "size": 15, "budget": 100, "shards": 4,
+            "plan": PLAN, "notebook": "owner/dryrun", "notebook_version": 1,
+            "lease_seconds": 1800, "duplicate_every": 2,
+        },
+    )
+    check(created.get("wanted_twice") == 2, "shared: campaign with 4 shards, 2 wanted twice")
+    added = operator.tool("add_participant", {"nickname": GROUP, "shared": True})
+    check(added.get("shared") is True, "shared: group participant gets one token")
+    group = Client(url, added["token"])
+
+    names = [tool["name"] for tool in group.rpc("tools/list")["tools"]]
+    expected = ["get_task", "heartbeat", "release", "submit_result", "status"]
+    check(names == expected, "shared: the token lists the five participant tools only")
+    for name in ("add_participant", "revoke_participant", "delete_participant", "create_campaign",
+                 "set_campaign_state", "delete_campaign", "list_results", "get_result",
+                 "set_verdict"):
+        _, reply, _ = group.post(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": name, "arguments": {"nickname": NICKNAMES[0],
+                                                    "campaign": CAMPAIGN, "result_id": 1}}}
+        )
+        if "error" not in reply:
+            check(False, "shared: operator tool %s is refused" % name)
+    check(True, "shared: all nine operator tools are refused for the token")
+
+    only = {"campaign": GROUP_CAMPAIGN}
+    leases = []
+    for number in range(6):
+        task = group.tool("get_task", dict(only, runner="run-%d" % number))
+        check("lease_id" in task, "shared: run-%d takes shard %s" % (number, task.get("shard")))
+        leases.append(task)
+    refused(group.tool("get_task", only), "nothing_to_do", "shared: a seventh run finds nothing")
+    taken = sorted(task["shard"] for task in leases)
+    twice = sorted(shard for shard in set(taken) if taken.count(shard) == 2)
+    check(sorted(set(taken)) == [0, 1, 2, 3] and len(twice) == 2,
+          "shared: six leases cover 4 shards, the 2 duplicated ones twice")
+    check(group.tool("get_task", dict(only, runner="x" * 65)).get("error") == "invalid_runner",
+          "shared: a runner label over 64 characters is refused")
+
+    verdicts = {}
+    for number, task in enumerate(leases):
+        shard = task["shard"]
+        # The second run of the first duplicated shard claims other sums.
+        second = shard in verdicts
+        claim = digest_for(shard + 1000) if second and shard == twice[0] else digest_for(shard)
+        data = journal("shard %d by run-%d" % (shard, number))
+        out = group.tool("submit_result", submission(task, data, claim))
+        check("verdict" in out, "shared: run-%d submits shard %d" % (number, shard))
+        verdicts.setdefault(shard, []).append(out["verdict"])
+    check(verdicts[twice[1]] == ["pending", "accepted"],
+          "shared: equal digests from two leases of one token are accepted at once")
+    check(verdicts[twice[0]] == ["pending", "pending"],
+          "shared: different digests from two leases stay pending")
+    seen = operator.tool("status", only)
+    shards = seen["shards"]
+    check((shards["accepted"], shards["conflicting"], shards["pending"]) == (1, 1, 2),
+          "shared: status shows 1 accepted, 1 conflicting, 2 pending")
+    labels = {row["runner"]: row["leases"] for row in seen.get("runners", [])}
+    check(labels == {"run-%d" % number: 1 for number in range(6)},
+          "shared: the operator sees leases counted per runner")
+    check("runners" not in group.tool("status", only), "shared: the token does not see runners")
 
 
 def rate_limit(operator):
@@ -277,13 +358,17 @@ def main():
     failed = False
     try:
         run(url, operator)
+        run_shared(url, operator)
     except Exception as error:
         failed = True
         print("STOPPED: %r" % (error,))
     finally:
         cleanup(operator)
-        gone = operator.tool("status", {"campaign": CAMPAIGN}).get("error") == "unknown_campaign"
-        print(("ok    " if gone else "FAIL  ") + "cleanup: the dry-run campaign is gone")
+        gone = all(
+            operator.tool("status", {"campaign": campaign}).get("error") == "unknown_campaign"
+            for campaign in (CAMPAIGN, GROUP_CAMPAIGN)
+        )
+        print(("ok    " if gone else "FAIL  ") + "cleanup: the dry-run campaigns are gone")
     limited = rate_limit(operator)
     print(("ok    " if limited else "FAIL  ") + "more than 60 calls a minute are refused with 429")
     print("the operator token is now limited for up to a minute")

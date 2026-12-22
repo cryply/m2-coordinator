@@ -23,11 +23,17 @@ pub fn list(caller: Caller) -> Vec<Value> {
         &["campaign"],
     );
     match caller {
-        Caller::Participant(_) => vec![
+        Caller::Participant(_) | Caller::Shared(_) => vec![
             tool(
                 "get_task",
                 "Take a shard of an active campaign. Returns everything needed to run it.",
-                json!({"campaign": {"type": "string", "description": "Optional campaign name."}}),
+                json!({
+                    "campaign": {"type": "string", "description": "Optional campaign name."},
+                    "runner": {
+                        "type": "string",
+                        "description": "Optional label of this run, up to 64 characters."
+                    },
+                }),
                 &[],
             ),
             tool(
@@ -69,7 +75,13 @@ pub fn list(caller: Caller) -> Vec<Value> {
             tool(
                 "add_participant",
                 "Register a participant. Returns the bearer token once.",
-                json!({"nickname": {"type": "string"}}),
+                json!({
+                    "nickname": {"type": "string"},
+                    "shared": {
+                        "type": "boolean",
+                        "description": "One token for many runs of a shared notebook."
+                    },
+                }),
                 &["nickname"],
             ),
             tool(

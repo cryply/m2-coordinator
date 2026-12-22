@@ -4,7 +4,13 @@
 use crate::usecase::Caller;
 use std::collections::HashMap;
 
-pub const PER_MINUTE: u32 = 60;
+/// Calls a minute for one token; a shared token serves 20 to 40 runs at once.
+fn per_minute(caller: Caller) -> u32 {
+    match caller {
+        Caller::Shared(_) => 600,
+        Caller::Operator | Caller::Participant(_) => 60,
+    }
+}
 
 #[derive(Default)]
 pub struct Limiter(HashMap<Caller, (i64, u32)>);
@@ -18,7 +24,7 @@ impl Limiter {
             *slot = (minute, 0);
         }
         slot.1 += 1;
-        slot.1 <= PER_MINUTE
+        slot.1 <= per_minute(caller)
     }
 }
 
@@ -34,5 +40,8 @@ mod tests {
         assert!(!limiter.allow(a, 179));
         assert!(limiter.allow(Caller::Participant(2), 179));
         assert!(limiter.allow(a, 180));
+        let group = Caller::Shared(3);
+        assert!((0..600).all(|_| limiter.allow(group, 120)));
+        assert!(!limiter.allow(group, 121));
     }
 }

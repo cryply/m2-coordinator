@@ -19,10 +19,10 @@ pub fn add_participant(db: &impl Db, arguments: Value, now: i64) -> Result<Outco
         return Ok(Err("nickname_taken"));
     }
     let token = token::Token::random().map_err(|e| Error::RustError(e.to_string()))?;
-    participant::insert(db, &new.nickname, &token.sha256(), now)?;
-    Ok(Ok(
-        json!({"nickname": new.nickname, "token": token.as_str()}),
-    ))
+    participant::insert(db, &new, &token.sha256(), now)?;
+    Ok(Ok(json!({
+        "nickname": new.nickname, "shared": new.shared, "token": token.as_str()
+    })))
 }
 
 /// Creates a campaign with its shard rows; some shards are wanted twice.

@@ -58,6 +58,10 @@ curl -s <url>/mcp -H "Authorization: Bearer <token>" -H 'Content-Type: applicati
    python3 scripts/submit.py <url> <token file> <lease_id> result/<campaign>-shard-017.json
    ```
 
+   `<url>` here is the service address itself, `https://<name>.workers.dev`.
+   The curl examples call `<url>/mcp`; the scripts add `/mcp` on their own
+   (an address that already ends in `/mcp` works too).
+
    Late results are welcome: an expired lease can still be submitted.
 7. **If you cannot finish,** call `release {"lease_id"}` so that someone else
    can take the shard.
@@ -98,9 +102,11 @@ shard then goes to someone else.
 
 Rules worth knowing:
 
-- At most 5 held leases per participant (Kaggle allows 5 CPU sessions).
+- At most 5 held leases per participant (Kaggle allows 5 CPU sessions). A
+  shared group token has no such cap, see below.
 - A journal is at most 4 MB before base64 and must be a gzip file.
-- At most 60 calls per minute per token; beyond that the answer is HTTP 429.
+- At most 60 calls per minute per token (600 for a shared group token); beyond
+  that the answer is HTTP 429.
 - `status {"campaign"}` shows shard counts and your own leases, nobody else's.
 - Some shards are computed twice on purpose. If two participants hand in the
   same digest for the same shard, both results are accepted at once.
@@ -129,6 +135,24 @@ journal file, plain or gzip.
 
 Progress without a token: `GET <url>/status` (numbers only, cached for a minute).
 
+### The shared group notebook
+
+A campaign can also be run from one notebook that is open to the whole group:
+you press Save & Run and nothing else. The token for that is one for the whole
+group and sits in the notebook text; many runs work behind it at the same time.
+Such a token has no cap of 5 leases, may take a shard that another run already
+holds when the shard is computed twice on purpose, and two of its runs handing
+in the same digest for a shard confirm each other.
+
+Each run should pass a label of its own in `get_task`, for example
+`{"campaign": "<name>", "runner": "<any text up to 64 characters>"}`. It is the
+only way to tell the runs behind the shared token apart.
+
+Because everyone in the group can read the token, it can do nothing except
+`get_task`, `heartbeat`, `release`, `submit_result` and `status`. Any run can
+touch another run's lease, though, so please use only the `lease_id` your own
+run was given.
+
 ## For the operator
 
 The admin token is a Worker secret; it is never stored in the database or in
@@ -136,7 +160,7 @@ this repository. Operator tools, all through the same `/mcp` endpoint:
 
 | Tool | What it does |
 | --- | --- |
-| `add_participant {"nickname"}` | Registers a participant, returns the token once |
+| `add_participant {"nickname","shared"}` | Registers a participant, returns the token once; `shared: true` for a group token |
 | `revoke_participant {"nickname"}` | Revokes the token, gives back held shards |
 | `create_campaign {...}` | Creates a campaign and its shards |
 | `set_campaign_state {"campaign","state"}` | `active`, `paused` or `closed` |
@@ -146,6 +170,10 @@ this repository. Operator tools, all through the same `/mcp` endpoint:
 | `delete_campaign {"campaign"}` | Removes a closed campaign with all its data |
 | `delete_participant {"nickname"}` | Removes a revoked participant with no leases left |
 | `status {"campaign"}` | Shard counts by state |
+
+For a shared group notebook set `lease_seconds` in `create_campaign` to
+something short, such as 1800: abandoned shards then return to the pool
+quickly. With `status` you see the leases counted per `runner` label.
 
 Verification happens outside the service: download pending results, run the
 campaign code's own audit on them, recompute each digest from the journal and
@@ -175,6 +203,7 @@ npx wrangler deploy
 
 `scripts/dry_run.py <url> <token file>` plays a whole campaign with two fake
 participants against a running service and removes everything it created.
+All scripts take the service address without `/mcp`.
 `python3 scripts/test_digest.py` checks the digest code.
 
 ## Layout

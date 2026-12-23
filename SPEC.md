@@ -1,6 +1,6 @@
 # m2-coordinator: task coordinator for distributed Rapaport M2 runs
 
-Status: draft 5, 2026-12-22. Milestones 1 to 4 are built; decisions taken while
+Status: draft 6, 2026-12-23. Milestones 1 to 4 are built; decisions taken while
 building are folded in below.
 
 ## 1. Purpose
@@ -182,6 +182,31 @@ lease, since lease ids are plain numbers. Two results from one token are no
 longer two independent parties, so matching digests prove less than between
 normal participants; the operator's recomputation of the digest from the
 journal stays the real check.
+
+### Campaigns that require the audit
+
+A campaign created with `audit_required: true` (column
+`campaign.audit_required`) is accepted only on the campaign code's own audit,
+which checks that a journal's ranges cover the shard without gaps and that the
+target sum matches the plan. Two runs agreeing on a digest do not prove that:
+both can be wrong in the same way. In such a campaign:
+
+- `submit_result` never accepts by equal digests; the results stay pending
+  (different digests are still flagged as conflicting);
+- `set_verdict` with `accepted` needs `audited_sha256`, the file hash of the
+  audited journal, and it must equal the stored hash; otherwise the answer is
+  `audit_required` or `audit_mismatch`. A given `audited_sha256` is checked in
+  any campaign;
+- the `status` tool reports `audit_required`. The public `/status` does not
+  change.
+
+The coordinator still runs no campaign code. The audit is run elsewhere on the
+journals downloaded with `check_results.py --save`, and its outcome is handed
+over as a list with one line per result:
+`result_id<TAB>shard<TAB>sha256 of the journal file<TAB>pass|fail`
+(`scripts/audit_file.py`). `scripts/accept_results.py` takes it with `--audit`
+and refuses to accept anything in such a campaign without it. The two trial
+n=15 campaigns were accepted without the audit; for (17,1) it is mandatory.
 
 ### heartbeat (participant)
 

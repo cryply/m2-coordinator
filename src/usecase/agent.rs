@@ -187,7 +187,8 @@ pub fn submit_result(
     result::store(db, result_id, &args.journal_gz_base64)?;
     lease::set_state(db, args.lease_id, "submitted")?;
 
-    let twins = if args.complete {
+    // Where the audit is required, equal digests prove too little to accept anything.
+    let twins = if args.complete && found.audit_required == 0 {
         result::twins(
             db,
             result_id,

@@ -170,11 +170,11 @@ this repository. Operator tools, all through the same `/mcp` endpoint:
 | --- | --- |
 | `add_participant {"nickname","shared"}` | Registers a participant, returns the token once; `shared: true` for a group token |
 | `revoke_participant {"nickname"}` | Revokes the token, gives back held shards |
-| `create_campaign {...}` | Creates a campaign and its shards |
+| `create_campaign {...}` | Creates a campaign and its shards; `audit_required: true` turns off automatic acceptance |
 | `set_campaign_state {"campaign","state"}` | `active`, `paused` or `closed` |
 | `list_results {"campaign","verdict"}` | Results, optionally by verdict |
 | `get_result {"result_id"}` | The stored journal as base64 |
-| `set_verdict {"result_id","verdict"}` | `accepted` or `rejected` for a pending result |
+| `set_verdict {"result_id","verdict","audited_sha256"}` | `accepted` or `rejected` for a pending result |
 | `delete_campaign {"campaign"}` | Removes a closed campaign with all its data |
 | `delete_participant {"nickname"}` | Removes a revoked participant with no leases left |
 | `status {"campaign"}` | Shard counts by state |
@@ -187,7 +187,30 @@ Verification happens outside the service: download pending results, run the
 campaign code's own audit on them, recompute each digest from the journal and
 compare it with the claimed one, then call `set_verdict`.
 `scripts/check_results.py <url> <token file> <campaign> --save <dir>` does the
-download and the digest comparison for every pending result; it only reads. A shard with a
+download and the digest comparison for every pending result; it only reads.
+`scripts/accept_results.py <url> <token file> <campaign>` shows which pending
+results would be accepted by the same check, and accepts them with `--yes`.
+
+### Campaigns that require the audit
+
+Create a campaign with `"audit_required": true` when equal digests are not
+proof enough, as for a result nobody has seen before. In such a campaign:
+
+- nothing is accepted automatically; two equal digests for a shard both stay
+  pending;
+- `set_verdict` accepts a result only with `"audited_sha256"`, the file hash of
+  the journal that passed the audit, and only if it is the stored journal's
+  hash (`audit_required`, `audit_mismatch` otherwise);
+- `accept_results.py` refuses to run without `--audit <file>` and accepts only
+  the results listed there with the verdict `pass`.
+
+The audit itself is the campaign code's own check of a journal and is run
+outside this service, on the journals downloaded with
+`check_results.py --save`. Its outcome goes into the audit list, one line per
+result: `result_id<TAB>shard<TAB>sha256 of the journal file<TAB>pass|fail`.
+`scripts/audit_file.py pass <journal>...` prints such lines for saved journals;
+it judges nothing itself. Because a line carries the journal's hash, it cannot
+be reused for another journal. A shard with a
 complete result that awaits a verdict is not handed out again; rejecting the
 result frees it.
 

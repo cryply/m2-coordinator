@@ -29,6 +29,9 @@ pub struct New {
     pub lease_seconds: u32,
     #[serde(default = "default_duplicate_every")]
     pub duplicate_every: u32,
+    /// Accept results only after the campaign code's audit, never by equal digests alone.
+    #[serde(default)]
+    pub audit_required: bool,
 }
 
 impl New {
@@ -84,11 +87,12 @@ pub struct Listed {
     pub id: i64,
     pub name: String,
     pub state: String,
+    pub audit_required: u8,
 }
 
 pub fn find(db: &impl Db, name: &str) -> Result<Option<Listed>> {
     db.first(
-        "SELECT id, name, state FROM campaign WHERE name = ?",
+        "SELECT id, name, state, audit_required FROM campaign WHERE name = ?",
         vec![name.into()],
     )
 }
@@ -100,7 +104,8 @@ pub fn delete(db: &impl Db, id: i64) -> Result<()> {
 /// Campaigns that are not closed, oldest first.
 pub fn open(db: &impl Db) -> Result<Vec<Listed>> {
     db.rows(
-        "SELECT id, name, state FROM campaign WHERE state != 'closed' ORDER BY id",
+        "SELECT id, name, state, audit_required FROM campaign
+         WHERE state != 'closed' ORDER BY id",
         vec![],
     )
 }
@@ -118,8 +123,8 @@ pub fn set_state(db: &impl Db, name: &str, state: &str) -> Result<bool> {
 pub fn insert(db: &impl Db, new: &New, now: i64) -> Result<i64> {
     let row: Option<Id> = db.first(
         "INSERT INTO campaign (name, size, classes, budget, shards, plan, notebook,
-            notebook_version, lease_seconds, duplicate_every, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            notebook_version, lease_seconds, duplicate_every, audit_required, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         vec![
             new.name.as_str().into(),
             i64::from(new.size).into(),
@@ -131,6 +136,7 @@ pub fn insert(db: &impl Db, new: &New, now: i64) -> Result<i64> {
             i64::from(new.notebook_version).into(),
             i64::from(new.lease_seconds).into(),
             i64::from(new.duplicate_every).into(),
+            i64::from(new.audit_required).into(),
             now.into(),
         ],
     )?;

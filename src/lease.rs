@@ -17,6 +17,7 @@ pub struct Lease {
     pub state: String,
     pub lease_seconds: i64,
     pub plan: String,
+    pub audit_required: u8,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -112,7 +113,7 @@ pub fn find(db: &impl Db, id: i64, participant_id: i64) -> Result<Option<Lease>>
     db.first(
         "SELECT l.campaign_id AS campaign_id, l.shard AS shard, l.taken_at AS taken_at,
                 l.state AS state, c.lease_seconds AS lease_seconds,
-                c.plan AS plan
+                c.plan AS plan, c.audit_required AS audit_required
          FROM lease l JOIN campaign c ON c.id = l.campaign_id
          WHERE l.id = ? AND l.participant_id = ?",
         vec![id.into(), participant_id.into()],

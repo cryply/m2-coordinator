@@ -29,6 +29,7 @@ pub struct Found {
     pub digest: String,
     pub complete: u8,
     pub verdict: String,
+    pub audit_required: u8,
 }
 
 /// Another complete result for the same shard with the same digest.
@@ -119,8 +120,10 @@ pub fn find(db: &impl Db, id: i64) -> Result<Option<Found>> {
     db.first(
         "SELECT l.campaign_id AS campaign_id, l.shard AS shard, r.bytes AS bytes,
                 r.sha256 AS sha256, r.digest AS digest, r.complete AS complete,
-                r.verdict AS verdict
-         FROM result r JOIN lease l ON l.id = r.lease_id WHERE r.id = ?",
+                r.verdict AS verdict, c.audit_required AS audit_required
+         FROM result r JOIN lease l ON l.id = r.lease_id
+              JOIN campaign c ON c.id = l.campaign_id
+         WHERE r.id = ?",
         vec![id.into()],
     )
 }

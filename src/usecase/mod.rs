@@ -72,9 +72,10 @@ pub fn status(db: &impl Db, caller: Caller, arguments: Value, now: i64) -> Resul
     let Ok(args) = serde_json::from_value::<Args>(arguments) else {
         return Ok(Err("invalid_arguments"));
     };
-    let Some(campaign_id) = campaign::id(db, &args.campaign)? else {
+    let Some(found) = campaign::find(db, &args.campaign)? else {
         return Ok(Err("unknown_campaign"));
     };
+    let campaign_id = found.id;
     lease::sweep(db, now)?;
     let mine = match caller.worker() {
         Some((id, _)) => lease::mine(db, campaign_id, id)?,
@@ -82,6 +83,7 @@ pub fn status(db: &impl Db, caller: Caller, arguments: Value, now: i64) -> Resul
     };
     let mut out = json!({
         "campaign": args.campaign,
+        "audit_required": found.audit_required == 1,
         "shards": progress::Shards::load(db, campaign_id)?.counts(),
         "active_participants": lease::active_participants(db, campaign_id)?,
         "my_leases": mine,

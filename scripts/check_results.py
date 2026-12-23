@@ -17,6 +17,7 @@ import hashlib
 import os
 import sys
 import time
+import zlib
 
 from digest import digest_of_journal
 from dry_run import Client
@@ -59,7 +60,7 @@ def main():
         else:
             try:
                 state = "ok" if digest_of_journal(data) == got["digest"] else "DIGEST-MISMATCH"
-            except (ValueError, OSError, EOFError) as error:
+            except (ValueError, OSError, EOFError, zlib.error) as error:
                 state = "UNREADABLE (%s)" % error
         bad += state.isupper() or state.startswith("UNREADABLE")
         print("shard %3d  result %4d  %-12s %-9s %s"

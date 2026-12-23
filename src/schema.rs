@@ -65,7 +65,7 @@ pub const TABLES: [&str; 6] = [
     )",
 ];
 
-const MIGRATIONS: [&str; 7] = [
+const MIGRATIONS: [&str; 8] = [
     // What the participant says the journal sums to; duplicates are compared by it.
     "ALTER TABLE result ADD COLUMN digest TEXT NOT NULL DEFAULT ''",
     // It holds the plan id printed by the campaign code, not a file hash.
@@ -79,6 +79,9 @@ const MIGRATIONS: [&str; 7] = [
     "CREATE INDEX lease_by_shard ON lease (campaign_id, shard)",
     "CREATE INDEX lease_by_state ON lease (state, expires_at)",
     "CREATE INDEX lease_by_participant ON lease (participant_id)",
+    // Results of such a campaign are accepted only by the operator, after the campaign
+    // code's own audit; equal digests alone accept nothing.
+    "ALTER TABLE campaign ADD COLUMN audit_required INTEGER NOT NULL DEFAULT 0",
 ];
 
 /// Brings the database to the current layout; safe to run on every start.

@@ -94,6 +94,10 @@ pub fn list(caller: Caller) -> Vec<Value> {
                     "notebook": {"type": "string"}, "notebook_version": {"type": "integer"},
                     "lease_seconds": {"type": "integer"},
                     "duplicate_every": {"type": "integer"},
+                    "audit_required": {
+                        "type": "boolean",
+                        "description": "Accept results only after the campaign code's audit."
+                    },
                 }),
                 &[
                     "name",
@@ -132,7 +136,13 @@ pub fn list(caller: Caller) -> Vec<Value> {
             tool(
                 "set_verdict",
                 "Accept or reject a pending result.",
-                json!({"result_id": {"type": "integer"}, "verdict": {"type": "string"}}),
+                json!({
+                    "result_id": {"type": "integer"}, "verdict": {"type": "string"},
+                    "audited_sha256": {
+                        "type": "string",
+                        "description": "File hash of the audited journal; needed to accept where the audit is required."
+                    },
+                }),
                 &["result_id", "verdict"],
             ),
             tool(

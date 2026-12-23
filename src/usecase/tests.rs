@@ -650,3 +650,129 @@ fn campaign_lease_time_is_set_at_creation() {
     .unwrap();
     assert_eq!(take(&db, 1, T0).unwrap()["expires_at"], T0 + 1800);
 }
+
+/// A database with participants 1 and 2 and one campaign "c" that requires the audit.
+fn setup_audited(shards: u32, duplicate_every: u32) -> Memory {
+    let db = Memory::new();
+    for nickname in ["a", "b"] {
+        operator::add_participant(&db, json!({"nickname": nickname}), T0)
+            .unwrap()
+            .unwrap();
+    }
+    operator::create_campaign(
+        &db,
+        json!({
+            "name": "c", "size": 17, "budget": 100, "shards": shards, "plan": "0".repeat(64),
+            "notebook": "owner/nb", "notebook_version": 1, "lease_seconds": 100,
+            "duplicate_every": duplicate_every, "audit_required": true,
+        }),
+        T0,
+    )
+    .unwrap()
+    .unwrap();
+    db
+}
+
+#[test]
+fn where_the_audit_is_required_equal_digests_accept_nothing() {
+    let db = setup_audited(1, 1);
+    let (a, b) = (take(&db, 1, T0).unwrap(), take(&db, 2, T0).unwrap());
+    let first = submit(&db, 1, &a, &gz(3, 10), "s", true).unwrap();
+    let second = submit(&db, 2, &b, &gz(4, 10), "s", true).unwrap();
+    assert_eq!(
+        (&first["verdict"], &second["verdict"]),
+        (&json!("pending"), &json!("pending"))
+    );
+    let now = counts(&db);
+    assert_eq!(
+        (&now["accepted"], &now["pending"], &now["conflicting"]),
+        (&json!(0), &json!(1), &json!(0))
+    );
+    // Both results wait, so nobody is sent to compute the shard a third time.
+    assert_eq!(take(&db, 1, T0 + 2), Err("nothing_to_do"));
+    let seen = status(&db, Caller::Operator, json!({"campaign": "c"}), T0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen["audit_required"], true);
+}
+
+#[test]
+fn accepting_needs_the_hash_of_the_audited_journal() {
+    let db = setup_audited(1, 0);
+    let lease = take(&db, 1, T0).unwrap();
+    let out = submit(&db, 1, &lease, &gz(3, 10), "s", true).unwrap();
+    let verdict = |extra: Value| {
+        let mut args = json!({"result_id": out["result_id"], "verdict": "accepted"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        operator::set_verdict(&db, args).unwrap()
+    };
+    assert_eq!(verdict(json!({})), Err("audit_required"));
+    assert_eq!(
+        verdict(json!({"audited_sha256": "f".repeat(64)})),
+        Err("audit_mismatch")
+    );
+    assert_eq!(counts(&db)["accepted"], 0);
+    verdict(json!({"audited_sha256": out["sha256"]})).unwrap();
+    assert_eq!(counts(&db)["accepted"], 1);
+}
+
+#[test]
+fn rejecting_needs_no_audit_and_ordinary_campaigns_are_unchanged() {
+    let db = setup_audited(1, 0);
+    let lease = take(&db, 1, T0).unwrap();
+    let out = submit(&db, 1, &lease, &gz(3, 10), "s", true).unwrap();
+    operator::set_verdict(
+        &db,
+        json!({"result_id": out["result_id"], "verdict": "rejected"}),
+    )
+    .unwrap()
+    .unwrap();
+
+    let db = setup(1, 0);
+    let lease = take(&db, 1, T0).unwrap();
+    let out = submit(&db, 1, &lease, &gz(3, 10), "s", true).unwrap();
+    let seen = status(&db, Caller::Operator, json!({"campaign": "c"}), T0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen["audit_required"], false);
+    // A wrong hash is refused even where the audit is optional.
+    let wrong = operator::set_verdict(
+        &db,
+        json!({"result_id": out["result_id"], "verdict": "accepted", "audited_sha256": "0".repeat(64)}),
+    );
+    assert_eq!(wrong.unwrap(), Err("audit_mismatch"));
+    operator::set_verdict(
+        &db,
+        json!({"result_id": out["result_id"], "verdict": "accepted"}),
+    )
+    .unwrap()
+    .unwrap();
+}
+
+#[test]
+fn public_status_gained_no_fields() {
+    let db = setup_audited(1, 0);
+    let public = super::public_status(&db).unwrap();
+    let mut keys: Vec<&String> = public["campaigns"][0].as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["active_participants", "campaign", "shards", "state"]);
+    let mut counts: Vec<&String> = public["campaigns"][0]["shards"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    counts.sort();
+    assert_eq!(
+        counts,
+        [
+            "accepted",
+            "conflicting",
+            "free",
+            "leased",
+            "pending",
+            "total"
+        ]
+    );
+}

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Dry run of the coordinator: two fake participants on a 16-shard campaign, then
-seven runs behind one shared token on a 4-shard campaign.
+seven runs behind one shared token on a 4-shard campaign, then a campaign that
+requires the audit (this part first waits up to a minute for the call limit).
 
 Usage: dry_run.py URL TOKEN_FILE
 
@@ -28,6 +29,8 @@ NICKNAMES = ("dryrun-a", "dryrun-b")
 # The second part: one shared token used by several independent runs.
 GROUP_CAMPAIGN = "dryrun-shared"
 GROUP = "dryrun-group"
+# The third part: a campaign whose results are accepted only after the audit.
+AUDIT_CAMPAIGN = "dryrun-audit"
 PLAN = hashlib.sha256(b"dryrun").hexdigest()
 MAX_JOURNAL = 4 * 1024 * 1024
 # Without a campaign name get_task serves any active campaign, also a real one.
@@ -143,7 +146,7 @@ def cleanup(operator):
     """Removes whatever a run left behind; safe to call when nothing exists."""
     people = NICKNAMES + (GROUP,)
     steps = [("revoke_participant", {"nickname": nickname}) for nickname in people]
-    for campaign in (CAMPAIGN, GROUP_CAMPAIGN):
+    for campaign in (CAMPAIGN, GROUP_CAMPAIGN, AUDIT_CAMPAIGN):
         steps.append(("set_campaign_state", {"campaign": campaign, "state": "closed"}))
         steps.append(("delete_campaign", {"campaign": campaign}))
     steps += [("delete_participant", {"nickname": nickname}) for nickname in people]
@@ -269,6 +272,7 @@ def run(url, operator):
         public = json.loads(response.read())
     check("campaigns" in public and "dryrun-a" not in json.dumps(public),
           "public status answers without a token and shows no nicknames")
+    return a, b
 
 
 def run_shared(url, operator):
@@ -339,6 +343,45 @@ def run_shared(url, operator):
     check("runners" not in group.tool("status", only), "shared: the token does not see runners")
 
 
+def run_audit(operator, a, b):
+    """A campaign that requires the audit: equal digests accept nothing by themselves."""
+    # The operator is held to 60 calls a minute; start this part in a fresh minute.
+    wait = 62 - time.time() % 60
+    print("      waiting %d s for the operator's call limit" % wait)
+    time.sleep(wait)
+    created = operator.tool(
+        "create_campaign",
+        {
+            "name": AUDIT_CAMPAIGN, "size": 17, "budget": 100, "shards": 1,
+            "plan": PLAN, "notebook": "owner/dryrun", "notebook_version": 1,
+            "lease_seconds": 600, "duplicate_every": 1, "audit_required": True,
+        },
+    )
+    check(created.get("wanted_twice") == 1, "audit: campaign with 1 shard, wanted twice")
+    only = {"campaign": AUDIT_CAMPAIGN}
+    results = []
+    for who in (a, b):
+        task = who.tool("get_task", only)
+        out = who.tool("submit_result", submission(task, journal("audit run %d" % len(results)), digest_for(0)))
+        results.append(out)
+    check([out.get("verdict") for out in results] == ["pending", "pending"],
+          "audit: equal digests from two participants stay pending")
+    seen = operator.tool("status", only)
+    check(seen.get("audit_required") is True and seen["shards"]["accepted"] == 0,
+          "audit: status reports the campaign as audit-required, nothing accepted")
+
+    def verdict(result, extra):
+        return operator.tool("set_verdict", dict({"result_id": result["result_id"], "verdict": "accepted"}, **extra))
+
+    refused(verdict(results[0], {}), "audit_required", "audit: accepting without an audited hash is refused")
+    refused(verdict(results[0], {"audited_sha256": "0" * 64}), "audit_mismatch",
+            "audit: accepting with the hash of another journal is refused")
+    for result in results:
+        done = verdict(result, {"audited_sha256": result["sha256"]})
+        check(done.get("verdict") == "accepted", "audit: result %d accepted with its audited hash" % result["result_id"])
+    check(operator.tool("status", only)["shards"]["accepted"] == 1, "audit: the shard is accepted")
+
+
 def rate_limit(operator):
     for _ in range(70):
         status, _, _ = operator.post({"jsonrpc": "2.0", "id": 1, "method": "ping"})
@@ -357,8 +400,9 @@ def main():
     cleanup(operator)
     failed = False
     try:
-        run(url, operator)
+        a, b = run(url, operator)
         run_shared(url, operator)
+        run_audit(operator, a, b)
     except Exception as error:
         failed = True
         print("STOPPED: %r" % (error,))
@@ -366,7 +410,7 @@ def main():
         cleanup(operator)
         gone = all(
             operator.tool("status", {"campaign": campaign}).get("error") == "unknown_campaign"
-            for campaign in (CAMPAIGN, GROUP_CAMPAIGN)
+            for campaign in (CAMPAIGN, GROUP_CAMPAIGN, AUDIT_CAMPAIGN)
         )
         print(("ok    " if gone else "FAIL  ") + "cleanup: the dry-run campaigns are gone")
     limited = rate_limit(operator)

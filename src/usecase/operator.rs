@@ -122,11 +122,14 @@ pub fn get_result(db: &impl Db, arguments: Value) -> Result<Outcome> {
 }
 
 /// Settles a pending result: accepted counts toward the shard, rejected frees it.
+/// In a campaign that requires the audit, accepting needs the audited journal's hash.
 pub fn set_verdict(db: &impl Db, arguments: Value) -> Result<Outcome> {
     #[derive(Deserialize)]
     struct Args {
         result_id: i64,
         verdict: String,
+        /// The file hash of the journal that passed the audit.
+        audited_sha256: Option<String>,
     }
     let Ok(args) = serde_json::from_value::<Args>(arguments) else {
         return Ok(Err("invalid_arguments"));
@@ -143,6 +146,12 @@ pub fn set_verdict(db: &impl Db, arguments: Value) -> Result<Outcome> {
     if args.verdict == "accepted" {
         if found.complete != 1 {
             return Ok(Err("result_incomplete"));
+        }
+        // The audit is done outside; naming the audited journal ties the verdict to it.
+        match args.audited_sha256.as_deref() {
+            None if found.audit_required == 1 => return Ok(Err("audit_required")),
+            Some(audited) if audited != found.sha256 => return Ok(Err("audit_mismatch")),
+            _ => {}
         }
         shard::accept(db, found.campaign_id, found.shard, 1)?;
     }

@@ -301,6 +301,10 @@ digest is recomputed from the journal and compared with the claimed one.
   token), counted in memory
   (HTTP 429 when passed).
 - The public `GET /status` answer is cached in memory for 60 seconds.
+- `GET /monitor` is a static HTML page with inline CSS and JS and no external
+  resources. It polls `/status` of the same origin and shows progress per
+  campaign; it is answered by the Worker itself, without the Durable Object,
+  and adds nothing to `/status`.
 - Tokens are 32 random bytes, base64url. Stored only as SHA-256.
 - Admin token only as a Worker secret (`wrangler secret put`), never in the
   repository, never in chat.

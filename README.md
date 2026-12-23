@@ -134,6 +134,9 @@ it when verifying. `scripts/digest.py ranges.tsv` prints the digest of a
 journal file, plain or gzip.
 
 Progress without a token: `GET <url>/status` (numbers only, cached for a minute).
+The same numbers as a page for people: open `<url>/monitor` in a browser, also
+on a phone. It shows a progress bar per campaign and, after a few polls, a rate
+and a rough time left; it reads nothing but `/status`.
 
 ### The shared group notebook
 
@@ -209,6 +212,8 @@ npx wrangler deploy
 `scripts/dry_run.py <url> <token file>` plays a whole campaign with two fake
 participants against a running service and removes everything it created.
 All scripts take the service address without `/mcp`.
+`scripts/deploy.py <url> <token file>` deploys only when no shard is leased and
+then checks that every count in `/status` is the same as before.
 `python3 scripts/test_digest.py` checks the digest code.
 
 ## Layout
@@ -222,4 +227,5 @@ src/task.rs         view: the next shard for a participant
 src/progress.rs     view: where every shard of a campaign stands
 src/db.rs           the SQL trait shared by the Durable Object and the tests
 src/schema.rs       tables and numbered migrations
+src/monitor.html    the public progress page served at /monitor
 ```

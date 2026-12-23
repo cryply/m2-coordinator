@@ -1,6 +1,7 @@
 mod campaign;
 mod db;
 mod lease;
+mod monitor;
 mod participant;
 mod progress;
 mod rate;
@@ -30,6 +31,9 @@ const PROTOCOLS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    if req.method() == Method::Get && req.path() == "/monitor" {
+        return monitor_page();
+    }
     if req.method() == Method::Post {
         let length = req.headers().get("content-length")?;
         match length.and_then(|v| v.parse::<u64>().ok()) {
@@ -43,6 +47,17 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .get_by_name("main")?
         .fetch_with_request(req)
         .await
+}
+
+/// The static progress page; answered here so that it never wakes the Durable Object.
+fn monitor_page() -> Result<Response> {
+    let mut response = Response::from_html(monitor::PAGE)?;
+    let headers = response.headers_mut();
+    headers.set("content-security-policy", monitor::CONTENT_SECURITY_POLICY)?;
+    headers.set("x-content-type-options", "nosniff")?;
+    headers.set("referrer-policy", "no-referrer")?;
+    headers.set("cache-control", "public, max-age=300")?;
+    Ok(response)
 }
 
 #[durable_object]

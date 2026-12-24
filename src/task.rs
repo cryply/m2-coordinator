@@ -20,14 +20,15 @@ pub struct Task {
 }
 
 /// A shard still short of results (accepted, being computed, or awaiting a verdict);
-/// fewest live leases first, ties at random.
+/// fewest live leases first, then shards with a checkpoint, so that started work is
+/// finished before new work is begun; remaining ties at random.
 const SHORT: &str = "
 SELECT c.id AS campaign_id, c.name AS campaign, c.size AS size, c.classes AS classes,
        c.budget AS budget, c.shards AS shards, s.shard AS shard,
        c.plan AS plan, c.notebook AS notebook,
        c.notebook_version AS notebook_version, c.lease_seconds AS lease_seconds
 FROM shard s JOIN campaign c ON c.id = s.campaign_id
-WHERE c.state = 'active' AND (? IS NULL OR c.name = ?)
+WHERE c.state = 'active' AND (? IS NULL OR c.name = ?) AND s.closed = 0
   AND s.accepted
       + (SELECT count(*) FROM lease l
          WHERE l.campaign_id = s.campaign_id AND l.shard = s.shard AND l.state = 'held')
@@ -45,6 +46,8 @@ const NOT_OWN: &str = "
 const ORDER: &str = "
 ORDER BY (SELECT count(*) FROM lease l
           WHERE l.campaign_id = s.campaign_id AND l.shard = s.shard AND l.state = 'held'),
+         NOT EXISTS (SELECT 1 FROM checkpoint k
+                     WHERE k.campaign_id = s.campaign_id AND k.shard = s.shard AND k.ready = 1),
          random()
 LIMIT 1";
 

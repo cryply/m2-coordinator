@@ -66,6 +66,31 @@ curl -s <url>/mcp -H "Authorization: Bearer <token>" -H 'Content-Type: applicati
 7. **If you cannot finish,** call `release {"lease_id"}` so that someone else
    can take the shard.
 
+### A shard that takes more than one session
+
+In a large campaign one shard does not fit into one Kaggle session. Then the
+work is passed on by a checkpoint, the unfinished journal:
+
+1. `get_task` answers with a field `checkpoint`. If it is `null`, start the
+   shard from nothing. Otherwise it holds `sha256`, `bytes` and `assigned` of
+   the journal to resume from.
+2. Download it with `get_checkpoint {"lease_id"}`: the journal comes as base64
+   in `journal_gz_base64`. Check that its SHA-256 equals `sha256`, put it where
+   the notebook expects the journal, and run. Do not unpack or edit it.
+3. Before your session ends, hand in the journal as it is with
+   `submit_result` and `"complete": false` (`digest` may be left out). You may
+   do this several times during a run; each one replaces the previous
+   checkpoint of the shard. A checkpoint with a lower `assigned` than the
+   stored one is refused with `checkpoint_behind`.
+4. After the last checkpoint call `release {"lease_id"}`: the shard then goes
+   to the next runner, before any untouched shard. If you forget, it goes on
+   when the lease expires.
+5. The run that finishes the shard hands it in with `"complete": true` and
+   the digest, as in step 6 above. Only this one is a result.
+
+`scripts/submit.py` does steps 3 and 5: it sends a checkpoint when the json
+says `"complete": false`.
+
 ### Steps 2 to 5 from the command line
 
 ```
@@ -97,8 +122,9 @@ says which code the campaign was computed with, not something to check.
 
 Before handing in, check that `plan` in the json equals `plan` from `get_task`
 (otherwise the answer is `plan_mismatch`: you ran another plan) and that `rc`
-is 0. A run that stopped early has `complete: false`; hand it in anyway, the
-shard then goes to someone else.
+is 0. A run that stopped early has `complete: false`; hand it in anyway: it
+becomes the shard's checkpoint (see "A shard that takes more than one
+session"), and after `release` the next runner continues from it.
 
 Rules worth knowing:
 
@@ -157,7 +183,8 @@ Each run should pass a label of its own in `get_task`, for example
 only way to tell the runs behind the shared token apart.
 
 Because everyone in the group can read the token, it can do nothing except
-`get_task`, `heartbeat`, `release`, `submit_result` and `status`. Any run can
+`get_task`, `heartbeat`, `release`, `get_checkpoint`, `submit_result` and
+`status`. Any run can
 touch another run's lease, though, so please use only the `lease_id` your own
 run was given.
 
@@ -170,14 +197,29 @@ this repository. Operator tools, all through the same `/mcp` endpoint:
 | --- | --- |
 | `add_participant {"nickname","shared"}` | Registers a participant, returns the token once; `shared: true` for a group token |
 | `revoke_participant {"nickname"}` | Revokes the token, gives back held shards |
-| `create_campaign {...}` | Creates a campaign and its shards; `audit_required: true` turns off automatic acceptance |
+| `create_campaign {...}` | Creates a campaign and its shards; `audit_required: true` turns off automatic acceptance; `closed: [numbers]` lists shards that are complete from the start and are never handed out |
 | `set_campaign_state {"campaign","state"}` | `active`, `paused` or `closed` |
 | `list_results {"campaign","verdict"}` | Results, optionally by verdict |
 | `get_result {"result_id"}` | The stored journal as base64 |
 | `set_verdict {"result_id","verdict","audited_sha256"}` | `accepted` or `rejected` for a pending result |
 | `delete_campaign {"campaign"}` | Removes a closed campaign with all its data |
 | `delete_participant {"nickname"}` | Removes a revoked participant with no leases left |
-| `status {"campaign"}` | Shard counts by state |
+| `status {"campaign"}` | Shard counts by state; for the operator also `database_bytes` |
+
+Shard states in `status`, `/status` and on `/monitor`: `closed` (complete from
+the start, listed in `create_campaign`), `accepted` (through the coordinator),
+`conflicting`, `leased`, `pending` (a complete result awaits a verdict),
+`checkpointed` (partly computed, nobody is computing it now) and `free`.
+The percentage on `/monitor` counts closed, accepted and pending shards.
+
+For a campaign whose shards take several sessions set `lease_seconds` to 14400
+(4 hours): with heartbeats the lease then lasts up to 12 hours, a full Kaggle
+session, and a run that died gives the shard back after 4 hours at most.
+
+One journal may be up to 4 MiB gzipped. Everything is stored in one database
+whose size limit on the free plan is 1 GB by the Cloudflare storage FAQ; when
+it is reached, new journals are refused while reading and deleting still work.
+Watch `database_bytes`, and delete finished campaigns you have downloaded.
 
 For a shared group notebook set `lease_seconds` in `create_campaign` to
 something short, such as 1800: abandoned shards then return to the pool
@@ -245,7 +287,7 @@ then checks that every count in `/status` is the same as before.
 src/lib.rs          Worker entry, the Durable Object, MCP dispatch
 src/usecase/        what callers can do: operator.rs, agent.rs, tests.rs
 src/participant.rs  one module per table: participant, campaign, shard,
-src/campaign.rs     lease, result
+src/campaign.rs     lease, result, checkpoint
 src/task.rs         view: the next shard for a participant
 src/progress.rs     view: where every shard of a campaign stands
 src/db.rs           the SQL trait shared by the Durable Object and the tests

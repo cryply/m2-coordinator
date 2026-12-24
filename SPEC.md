@@ -1,7 +1,8 @@
 # m2-coordinator: task coordinator for distributed Rapaport M2 runs
 
-Status: draft 6, 2026-12-23. Milestones 1 to 4 are built; decisions taken while
-building are folded in below.
+Status: draft 7, 2026-12-24. Milestones 1 to 4 are built; decisions taken while
+building are folded in below. Draft 7 adds checkpoints (a shard may take several
+sessions) and shards closed from the start.
 
 ## 1. Purpose
 
@@ -115,6 +116,26 @@ CREATE TABLE result (
 );
 ```
 
+Added for shards that take several sessions (section 6, Checkpoints):
+
+```sql
+CREATE TABLE checkpoint (
+  id INTEGER PRIMARY KEY,
+  campaign_id INTEGER NOT NULL,
+  shard INTEGER NOT NULL,
+  lease_id INTEGER NOT NULL,          -- the lease that sent it
+  received_at INTEGER NOT NULL,
+  bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,               -- of the journal file
+  assigned TEXT NOT NULL,             -- claimed: targets accounted so far
+  ready INTEGER NOT NULL DEFAULT 0    -- 1 once all pieces are stored
+);
+CREATE TABLE checkpoint_chunk (checkpoint_id, seq, data, PRIMARY KEY (checkpoint_id, seq));
+```
+
+`shard` also got `closed INTEGER NOT NULL DEFAULT 0`: 1 for a shard that was
+complete before the campaign came to the coordinator.
+
 Times are Unix seconds. Big counters are decimal strings (they exceed 2^53).
 
 ## 6. Tools
@@ -126,12 +147,13 @@ All tools return JSON in the MCP `content[0].text` field.
 Input: `{}` or `{"campaign": "<name>"}`.
 
 Picks, inside one DO transaction:
-1. shards of an active campaign where
+1. shards of an active campaign that are not closed from the start, where
    `accepted + live leases + complete results awaiting a verdict < wanted`,
    excluding shards this participant already holds or already submitted
    (a finished shard is not computed again while its result waits for the
    operator; a rejected result frees it);
-2. among them the one with the fewest live leases, ties broken at random.
+2. among them the one with the fewest live leases; among those, a shard that has
+   a checkpoint goes before an untouched one; remaining ties are broken at random.
 
 Refuses with `{"error":"too_many_active"}` if the participant already holds 5
 live leases (Kaggle allows 5 CPU sessions).
@@ -142,8 +164,11 @@ Output:
 {"lease_id": 123, "campaign": "n17-r1-b151", "size": 17, "classes": "",
  "budget": 151, "shards": 256, "shard": 17, "plan": "...",
  "notebook": "owner/rapaport-coset-worker", "notebook_version": 3,
- "expires_at": 1798000000}
+ "expires_at": 1798000000,
+ "checkpoint": {"sha256": "...", "bytes": 3145728, "assigned": "125000000000",
+                "received_at": 1797990000}}
 ```
+`checkpoint` is `null` for a shard nobody has started.
 
 ### Shared participant (one token for a group notebook)
 
@@ -235,15 +260,49 @@ Checks, in this order, all cheap:
 - decoded size <= 4 MB;
 - gzip header present; the coordinator does NOT decompress or parse it.
 
-Stores the blob (section 7), its SHA-256 and size, marks the lease `submitted`.
-A result with `complete: false` is stored but does not count toward `accepted`;
-the shard goes back to the pool (for other participants).
+With `complete: true` it stores the blob (section 7), its SHA-256 and size,
+marks the lease `submitted` and deletes the shard's checkpoint.
 Output: `{"result_id": 77, "sha256": "...", "digest": "...", "verdict": "pending"}`.
+With `complete: false` the journal is a checkpoint, see below; it is never a
+result, gets no verdict and does not enter the audit flow.
 
 If a second complete result for the same shard arrives with the same `digest`
 as an earlier one from another participant, both get verdict `accepted` at
 once and `shard.accepted` is raised. Different digests for the same shard:
 both stay `pending` and the shard is flagged in `status`.
+
+### Checkpoints (shards longer than one session)
+
+For (17,1) one shard of 256 reaches about 54% in a full 10.3 h Kaggle session,
+and the campaign code allows at most 256 shards, so a shard is computed over
+about three sessions, possibly by different runners.
+
+- `submit_result` with `complete: false` stores the journal as the shard's
+  checkpoint. The same checks apply as for a result (lease `held` or `expired`,
+  plan, size, gzip header). In addition a checkpoint whose `assigned` is lower
+  than that of the stored one is refused with `checkpoint_behind` (an equal
+  count is taken); the counts are compared as numbers of any length.
+  Output: `{"checkpoint": true, "sha256": "...", "bytes": N, "assigned": "..."}`.
+- The lease is not changed: a run may send several checkpoints and then either
+  a complete result or `release`. An expired lease may still send one.
+- One checkpoint is kept per shard. The new one is written next to the old one
+  and becomes the one to resume from only when all its pieces are stored; the
+  old one is deleted after that.
+- `get_task` reports the checkpoint of the shard it hands out (above).
+  `get_checkpoint {"lease_id"}` (participant, the lease must be the caller's
+  and `held`) returns it:
+  `{"lease_id", "shard", "bytes", "sha256", "assigned", "received_at",
+  "journal_gz_base64"}`; `no_checkpoint` if the shard has none. The runner
+  checks the file hash against `sha256` and starts the campaign code from it.
+- A complete result deletes the shard's checkpoint. If that result is later
+  rejected, or the shard is wanted twice, the next run starts from nothing.
+- The coordinator cannot tell a good partial journal from a bad one. Whoever
+  holds a lease on a shard can replace its checkpoint; protection is the
+  campaign code's own check when it resumes, and the audit of the complete
+  journal.
+- Before the first complete result, all runs of a shard that is wanted twice
+  share one checkpoint, so the two results are not independent. Where the audit
+  is required, set `duplicate_every` to 0.
 
 ### The digest
 
@@ -270,9 +329,16 @@ recomputes the digest from the stored journal during verification
 
 ### status (participant or operator)
 
-Input: `{"campaign": "<name>"}`. Output: shard counts by state (free, leased,
-submitted pending, accepted, conflicting), number of active participants, and
-the caller's own leases. No other participant's nickname is shown to a
+Input: `{"campaign": "<name>"}`. Output: shard counts by state (closed, free,
+checkpointed, leased, pending, accepted, conflicting), number of active
+participants, and the caller's own leases. Every shard is in exactly one state;
+the first that fits, in the order closed, accepted, conflicting, leased,
+pending, checkpointed, free. `closed` means closed from the start and is kept
+apart from `accepted`, which counts only shards that went through the
+coordinator. `checkpointed` means: partly computed, nobody is computing it now.
+The public `/status` carries the same counts; `/monitor` shows them and counts
+closed, accepted and pending shards as computed. The operator also gets `database_bytes`, the size of the
+whole database (section 7). No other participant's nickname is shown to a
 participant.
 
 ### Operator tools (admin token only)
@@ -282,6 +348,10 @@ participant.
 - `revoke_participant {"nickname"}`.
 - `create_campaign {...columns of campaign...}` -> creates the shard rows and
   marks every `duplicate_every`-th shard, chosen at random, with wanted = 2.
+  `closed: [numbers]` lists shards that are complete from the start (as in a
+  repartitioned plan): they are never handed out and never wanted twice. The
+  list cannot be changed later. Refused with `invalid_closed` if a number is
+  repeated or is not a shard of the campaign.
 - `set_campaign_state {"campaign","state"}`.
 - `list_results {"campaign","verdict"}`.
 - `get_result {"result_id"}` -> blob as base64, for offline verification.
@@ -289,7 +359,8 @@ participant.
   rejected returns the shard to the pool. Only a pending result can be settled,
   and only a complete one can be accepted.
 - `delete_campaign {"campaign"}` -> removes a closed campaign with its shards,
-  leases, results and journals (for dry runs and finished campaigns).
+  leases, results, checkpoints and journals (for dry runs and finished
+  campaigns).
 - `delete_participant {"nickname"}` -> removes a revoked participant that has
   no leases left.
 
@@ -304,7 +375,39 @@ pieces of 1 MiB. No R2, no extra product. The Worker treats the journal as
 opaque bytes: it decodes it only to check the size and the gzip header and to
 hash it.
 
+Checkpoints are stored the same way in `checkpoint_chunk`.
+
+Size limits, checked against the Cloudflare documentation on 2026-12-24:
+
+- One journal, result or checkpoint: 4 MiB gzipped (4,194,304 bytes). This is
+  the coordinator's own limit (`MAX_BYTES` in `src/result.rs`); the request
+  body is capped at 6 MiB for it (`MAX_BODY` in `src/lib.rs`). The platform
+  allows more: 100 MB request body, 128 MB memory per isolate, 30 s CPU per
+  request in the object, 8 MB per row (a piece is 1 MiB).
+- The whole database: the free plan gives 5 GB per account. For one object the
+  limits table says 10 GB, but the storage FAQ on the same page says 1 GB on
+  the free plan; plan with 1 GB (1,000,000,000 bytes). When the limit is
+  reached, writes fail and reads and deletes still work.
+- A stored journal takes 4/3 of its size, because it is kept as base64 text.
+  So 1 GB holds about 750 journals of 1 MB, 375 of 2 MB or 250 of 3 MB
+  (gzipped); 5 GB holds five times as many.
+- A shard holds at most one journal that counts: its checkpoint, or, after the
+  checkpoint is deleted, its result (two results where wanted twice). For
+  (17,1), 192 open shards, that is at most 192 journals plus one more while a
+  checkpoint is being replaced: 256 MB at 1 MB each, 512 MB at 2 MB, 768 MB at
+  3 MB. It fits into 1 GB as long as the other campaigns in the database are
+  small. Keeping two checkpoints per shard (384 journals) would take 512, 1024
+  and 1536 MB and would not fit into 1 GB from 2 MB on.
+  `status` shows the operator `database_bytes`.
+
 ## 8. Lease expiry
+
+Lease length for long shards: a lease can be extended by `heartbeat` to at most
+`taken_at + 3 * lease_seconds`. Kaggle ends a CPU session after 12 hours, and a
+(17,1) session computes for about 10.5 hours. With `lease_seconds = 14400`
+(4 h) the cap is exactly 12 hours, so a run that sends a heartbeat at least
+every 4 hours (in practice every 30 to 60 minutes) keeps its lease for the
+whole session, and a run that died gives its shard back after 4 hours at most.
 
 No cron needed: every `get_task` first marks leases with `expires_at < now` as
 `expired`. An expired lease can still be submitted (see submit_result).
@@ -365,6 +468,13 @@ digest is recomputed from the journal and compared with the claimed one.
   which the participant sees, not the hash of plan.json.
 - Schema changes after the first release are applied as numbered migrations
   (`src/schema.rs`), tracked in a `meta` table.
-- Should a participant be able to ask for a specific shard (to resume their own
-  unfinished one)? Draft says no: shards are small enough to finish in a session.
+- Resolved: a shard may take several sessions. It is resumed from a checkpoint
+  kept by the coordinator (section 6); a participant still cannot ask for a
+  specific shard, but a started shard without a runner is handed out first.
+- Resolved: shards that are complete in the campaign's plan from the start are
+  listed as `closed` in `create_campaign`.
+- Open: which per-object size limit really applies on the free plan, 1 GB or
+  10 GB (section 7). If journals turn out larger than 3 MB: store bytes, not
+  base64; delete journals of accepted results after the operator has
+  downloaded them; the paid plan.
 - Who else gets the operator role besides Boris.

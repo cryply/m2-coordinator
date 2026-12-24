@@ -1,4 +1,5 @@
 mod campaign;
+mod checkpoint;
 mod db;
 mod lease;
 mod monitor;
@@ -160,7 +161,16 @@ impl Coordinator {
             "tools/call" => match serde_json::from_value::<rpc::ToolCall>(call.params) {
                 Ok(tool) => {
                     match usecase::call(&self.sql, caller, &tool.name, tool.arguments, now())? {
-                        Some(outcome) => rpc::tool(id, outcome),
+                        Some(mut outcome) => {
+                            if let (Caller::Operator, "status", Ok(out)) =
+                                (caller, tool.name.as_str(), &mut outcome)
+                            {
+                                // Everything stored counts against the size limit of
+                                // this one object; writes fail once it is reached.
+                                out["database_bytes"] = self.sql.database_size().into();
+                            }
+                            rpc::tool(id, outcome)
+                        }
                         None => rpc::error(id, rpc::INVALID_PARAMS, "unknown tool"),
                     }
                 }

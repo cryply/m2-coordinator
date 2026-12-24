@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Hand in one finished shard: reads the notebook's result json and the journal
-next to it, and calls submit_result.
+"""Hand in one shard: reads the notebook's result json and the journal next to
+it, and calls submit_result. A finished run is handed in as the result; an
+unfinished one ("complete": false in the json) as the shard's checkpoint, from
+which the next run resumes. After a checkpoint the lease is still held: release
+it if this session will not continue.
 
 Usage: submit.py URL TOKEN_FILE LEASE_ID RESULT_JSON
 

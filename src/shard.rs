@@ -19,22 +19,35 @@ pub fn duplicates(shards: u32, every: u32, mut random: impl FnMut() -> u32) -> V
     all
 }
 
-/// Creates the shard rows of a campaign; `twice` lists the shards wanted two times.
-pub fn create(db: &impl Db, campaign_id: i64, shards: u32, twice: &[u32]) -> Result<()> {
+/// Creates the shard rows of a campaign; `twice` lists the shards wanted two times,
+/// `closed` those that are complete from the start.
+pub fn create(
+    db: &impl Db,
+    campaign_id: i64,
+    shards: u32,
+    twice: &[u32],
+    closed: &[u32],
+) -> Result<()> {
     db.run(
         "INSERT INTO shard (campaign_id, shard)
          WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?)
          SELECT ?, i FROM n",
         vec![i64::from(shards).into(), campaign_id.into()],
     )?;
-    if twice.is_empty() {
+    mark(db, campaign_id, "wanted = 2", twice)?;
+    mark(db, campaign_id, "closed = 1", closed)
+}
+
+/// Applies `change` to the listed shards of a campaign.
+fn mark(db: &impl Db, campaign_id: i64, change: &str, shards: &[u32]) -> Result<()> {
+    if shards.is_empty() {
         return Ok(());
     }
-    // Numbers we generated ourselves; inlined because a query takes at most 100 bindings.
-    let list: Vec<String> = twice.iter().map(u32::to_string).collect();
+    // Plain numbers; inlined because a query takes at most 100 bindings.
+    let list: Vec<String> = shards.iter().map(u32::to_string).collect();
     db.run(
         &format!(
-            "UPDATE shard SET wanted = 2 WHERE campaign_id = ? AND shard IN ({})",
+            "UPDATE shard SET {change} WHERE campaign_id = ? AND shard IN ({})",
             list.join(",")
         ),
         vec![campaign_id.into()],

@@ -57,7 +57,8 @@ def differences(before, after):
             lines.append("%s: only %s the deploy" % (name, "after" if name in after else "before"))
             continue
         for kind in sorted(set(before[name]) | set(after[name])):
-            old, new = before[name].get(kind), after[name].get(kind)
+            # A count the older version did not report yet stands for zero.
+            old, new = before[name].get(kind, 0), after[name].get(kind, 0)
             if old != new:
                 lines.append("%s: %s was %s, is %s" % (name, kind, old, new))
     return lines

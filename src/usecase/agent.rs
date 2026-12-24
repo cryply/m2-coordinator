@@ -3,7 +3,7 @@
 use super::Outcome;
 use crate::db::Db;
 use crate::task::Task;
-use crate::{lease, result, shard, token};
+use crate::{checkpoint, lease, result, shard, token};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::Deserialize;
@@ -23,6 +23,7 @@ struct LeaseArgs {
 
 /// Hands out a shard. A shared participant stands for many independent runs: it has
 /// no five-lease cap and may hold one shard twice when the shard is wanted twice.
+/// If the shard was started before, the answer describes the checkpoint to resume from.
 pub fn get_task(
     db: &impl Db,
     participant_id: i64,
@@ -74,6 +75,7 @@ pub fn get_task(
         "classes": task.classes, "budget": task.budget, "shards": task.shards,
         "shard": task.shard, "plan": task.plan, "notebook": task.notebook,
         "notebook_version": task.notebook_version, "expires_at": expires_at,
+        "checkpoint": checkpoint::latest(db, task.campaign_id, task.shard)?,
     })))
 }
 
@@ -114,7 +116,30 @@ pub fn release(db: &impl Db, participant_id: i64, arguments: Value, now: i64) ->
     Ok(Ok(json!({"lease_id": id, "released": true})))
 }
 
-/// Stores a journal for a held or expired lease. Equal digests for the same shard from
+/// The partial journal a held lease resumes from, with its file hash.
+pub fn get_checkpoint(
+    db: &impl Db,
+    participant_id: i64,
+    arguments: Value,
+    now: i64,
+) -> Result<Outcome> {
+    let (id, found) = match held(db, participant_id, arguments, now)? {
+        Ok(pair) => pair,
+        Err(code) => return Ok(Err(code)),
+    };
+    let Some(stored) = checkpoint::latest(db, found.campaign_id, found.shard)? else {
+        return Ok(Err("no_checkpoint"));
+    };
+    Ok(Ok(json!({
+        "lease_id": id, "shard": found.shard, "bytes": stored.bytes,
+        "sha256": stored.sha256, "assigned": stored.assigned,
+        "received_at": stored.received_at,
+        "journal_gz_base64": checkpoint::load(db, stored.id)?,
+    })))
+}
+
+/// Stores a journal for a held or expired lease. A partial one becomes the shard's
+/// checkpoint and leaves the lease as it is; only a complete one is a result. Equal digests for the same shard from
 /// two participants, or from two leases of a shared participant, are accepted at once;
 /// the journal bytes may differ.
 pub fn submit_result(
@@ -172,6 +197,30 @@ pub fn submit_result(
         return Ok(Err("not_gzip"));
     }
     let sha256 = token::sha256_hex(&journal);
+    if !args.complete {
+        // A checkpoint may only move the shard forward, whoever sends it.
+        let stored = checkpoint::latest(db, found.campaign_id, found.shard)?;
+        if stored.is_some_and(|stored| checkpoint::behind(&args.assigned, &stored.assigned)) {
+            return Ok(Err("checkpoint_behind"));
+        }
+        checkpoint::store(
+            db,
+            &checkpoint::New {
+                campaign_id: found.campaign_id,
+                shard: found.shard,
+                lease_id: args.lease_id,
+                received_at: now,
+                bytes: journal.len(),
+                sha256: &sha256,
+                assigned: &args.assigned,
+            },
+            &args.journal_gz_base64,
+        )?;
+        return Ok(Ok(json!({
+            "checkpoint": true, "sha256": sha256, "bytes": journal.len(),
+            "assigned": args.assigned,
+        })));
+    }
     let result_id = result::insert(
         db,
         &result::New {
@@ -186,6 +235,9 @@ pub fn submit_result(
     )?;
     result::store(db, result_id, &args.journal_gz_base64)?;
     lease::set_state(db, args.lease_id, "submitted")?;
+    // Whoever computes this shard again, after a rejection or as the second copy,
+    // starts from nothing and not from this journal's past.
+    checkpoint::delete(db, found.campaign_id, found.shard)?;
 
     // Where the audit is required, equal digests prove too little to accept anything.
     let twins = if args.complete && found.audit_required == 0 {

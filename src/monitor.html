@@ -8,12 +8,14 @@
 :root {
   --bg: #f6f7f9; --card: #ffffff; --text: #1b1f24; --muted: #5d6673; --line: #d9dee5;
   --accepted: #2e8b57; --pending: #d9a400; --leased: #3b7dd8; --free: #c3c9d2;
+  --checkpointed: #8a63c7; --closed: #1f6b45;
   --conflicting: #c8372d; --warn-bg: #fdecea; --warn-text: #8c1d14;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #14171b; --card: #1d2127; --text: #e6e9ee; --muted: #98a2b0; --line: #313842;
     --accepted: #46b37a; --pending: #e0b82e; --leased: #5b9bef; --free: #4a525e;
+    --checkpointed: #a98be0; --closed: #2f7d55;
     --conflicting: #e5655b; --warn-bg: #3a1c19; --warn-text: #f3b0a9;
   }
 }
@@ -47,13 +49,13 @@ h1 { font-size: 20px; margin: 0 0 4px; }
   background: var(--free); margin: 10px 0;
 }
 .bar span { display: block; height: 100%; }
-.counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 6px 12px; margin: 0; padding: 0; list-style: none; }
+.counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 6px 12px; margin: 0; padding: 0; list-style: none; }
 .counts li { display: flex; align-items: center; gap: 6px; font-size: 15px; }
 .dot { width: 12px; height: 12px; border-radius: 3px; flex: none; }
 .counts b { margin-left: auto; font-variant-numeric: tabular-nums; }
 .accepted { background: var(--accepted); } .pending { background: var(--pending); }
 .leased { background: var(--leased); } .free { background: var(--free); }
-.conflicting { background: var(--conflicting); }
+.conflicting { background: var(--conflicting); } .checkpointed { background: var(--checkpointed); } .closed { background: var(--closed); }
 .speed { color: var(--muted); font-size: 14px; margin: 10px 0 0; }
 #empty { color: var(--muted); }
 footer { color: var(--muted); font-size: 13px; margin-top: 8px; }
@@ -66,16 +68,22 @@ footer { color: var(--muted); font-size: 13px; margin-top: 8px; }
 <p id="offline" role="status"></p>
 <div id="campaigns"></div>
 <p id="empty" hidden>No open campaigns.</p>
-<footer>Progress is counted in shards. The service refreshes these numbers about once a minute.</footer>
+<footer>Progress is counted in shards. A shard closed from start was complete before the campaign began. A checkpointed shard is partly computed and waits for the next run to continue it. The service refreshes these numbers about once a minute.</footer>
 </main>
 <script>
 "use strict";
 var POLL_MS = 60000;
 var MIN_POLLS = 3;        // show rate and time left only from this many polls on
 var KEEP_MS = 15 * 60000; // the rate looks at this much samplesBy at most
-var KINDS = ["accepted", "pending", "leased", "free", "conflicting"];
+var KINDS = ["closed", "accepted", "pending", "leased", "checkpointed", "free", "conflicting"];
+var LABELS = {closed: "closed from start"};
 
-var samplesBy = {};  // campaign name -> [{t: ms, done: accepted + pending}]
+// Shards that need no more computing: closed from the start, accepted, or awaiting a verdict.
+function doneOf(shards) {
+  return (shards.closed || 0) + (shards.accepted || 0) + (shards.pending || 0);
+}
+
+var samplesBy = {};  // campaign name -> [{t: ms, done: doneOf(shards)}]
 var polls = 0;
 var offlineSince = null;
 var timer = null;
@@ -123,7 +131,7 @@ function speedText(samples, left) {
 function card(item) {
   var shards = item.shards || {};
   var total = shards.total || 0;
-  var done = (shards.accepted || 0) + (shards.pending || 0);
+  var done = doneOf(shards);
   var box = el("section", "card");
 
   var head = el("div", "head");
@@ -133,12 +141,12 @@ function card(item) {
   box.appendChild(head);
 
   var percent = el("p", "percent", (total ? (100 * done / total).toFixed(1) : "0.0") + "%");
-  percent.appendChild(el("small", "", "computed (accepted + awaiting a verdict)"));
+  percent.appendChild(el("small", "", "computed (closed from start + accepted + awaiting a verdict)"));
   box.appendChild(percent);
 
   var bar = el("div", "bar");
   bar.setAttribute("role", "img");
-  bar.setAttribute("aria-label", KINDS.map(function (kind) { return kind + " " + (shards[kind] || 0); }).join(", "));
+  bar.setAttribute("aria-label", KINDS.map(function (kind) { return (LABELS[kind] || kind) + " " + (shards[kind] || 0); }).join(", "));
   var counts = el("ul", "counts");
   KINDS.forEach(function (kind) {
     var count = shards[kind] || 0;
@@ -147,7 +155,7 @@ function card(item) {
     bar.appendChild(part);
     var line = el("li");
     line.appendChild(el("span", "dot " + kind));
-    line.appendChild(el("span", "", kind));
+    line.appendChild(el("span", "", LABELS[kind] || kind));
     line.appendChild(el("b", "", String(count)));
     counts.appendChild(line);
   });
@@ -163,7 +171,7 @@ function show(data, now) {
   campaigns.forEach(function (item) {
     var shards = item.shards || {};
     var samples = samplesBy[item.campaign] || [];
-    samples.push({t: now.getTime(), done: (shards.accepted || 0) + (shards.pending || 0)});
+    samples.push({t: now.getTime(), done: doneOf(shards)});
     while (samples.length > 2 && now.getTime() - samples[0].t > KEEP_MS) { samples.shift(); }
     samplesBy[item.campaign] = samples;
     seen[item.campaign] = true;

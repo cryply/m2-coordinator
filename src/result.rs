@@ -1,4 +1,4 @@
-//! Result: a journal submitted for a lease, kept as opaque bytes.
+//! Result: a complete journal submitted for a lease, kept as opaque bytes.
 
 use crate::db::Db;
 use serde::{Deserialize, Serialize};
@@ -76,11 +76,18 @@ pub fn insert(db: &impl Db, new: &New) -> Result<i64> {
         .ok_or_else(|| "insert returned no id".into())
 }
 
+/// Cuts base64 text into the pieces a journal is stored in.
+pub fn pieces(base64: &str) -> impl Iterator<Item = String> + '_ {
+    // Base64 is ASCII, so any byte boundary is a character boundary.
+    base64
+        .as_bytes()
+        .chunks(CHUNK)
+        .map(|piece| String::from_utf8_lossy(piece).into_owned())
+}
+
 /// Stores the journal, given as base64 text, in pieces.
 pub fn store(db: &impl Db, result_id: i64, base64: &str) -> Result<()> {
-    for (seq, piece) in base64.as_bytes().chunks(CHUNK).enumerate() {
-        // Base64 is ASCII, so any byte boundary is a character boundary.
-        let piece = String::from_utf8_lossy(piece).into_owned();
+    for (seq, piece) in pieces(base64).enumerate() {
         db.run(
             "INSERT INTO result_chunk (result_id, seq, data) VALUES (?, ?, ?)",
             vec![result_id.into(), (seq as i64).into(), piece.into()],

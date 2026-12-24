@@ -32,6 +32,9 @@ pub struct New {
     /// Accept results only after the campaign code's audit, never by equal digests alone.
     #[serde(default)]
     pub audit_required: bool,
+    /// Shards that are complete from the start and are never handed out.
+    #[serde(default)]
+    pub closed: Vec<u32>,
 }
 
 impl New {
@@ -52,6 +55,11 @@ impl New {
                 .plan
                 .chars()
                 .all(|c| matches!(c, '0'..='9' | 'a'..='f'));
+        let mut closed = self.closed.clone();
+        closed.sort_unstable();
+        closed.dedup();
+        let closed_ok = closed.len() == self.closed.len()
+            && closed.last().is_none_or(|last| *last < self.shards);
         let checks = [
             ("invalid_name", name_ok),
             ("invalid_size", [7, 9, 11, 13, 15, 17].contains(&self.size)),
@@ -66,6 +74,7 @@ impl New {
                 "invalid_lease_seconds",
                 (60..=86400).contains(&self.lease_seconds),
             ),
+            ("invalid_closed", closed_ok),
         ];
         checks.iter().find(|(_, ok)| !ok).map(|(field, _)| *field)
     }
@@ -180,5 +189,12 @@ mod tests {
         assert_eq!(c.invalid(), None);
         c.plan = "A".repeat(64);
         assert_eq!(c.invalid(), Some("invalid_plan"));
+        c = sample();
+        c.closed = vec![1, 5, 255];
+        assert_eq!(c.invalid(), None);
+        c.closed = vec![1, 256];
+        assert_eq!(c.invalid(), Some("invalid_closed"));
+        c.closed = vec![5, 1, 5];
+        assert_eq!(c.invalid(), Some("invalid_closed"));
     }
 }

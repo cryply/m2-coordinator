@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Dry run of the coordinator: two fake participants on a 16-shard campaign, then
 seven runs behind one shared token on a 4-shard campaign, then a campaign that
-requires the audit (this part first waits up to a minute for the call limit).
+requires the audit (this part first waits up to a minute for the call limit),
+then a campaign with shards closed from the start, where one shard is computed
+in two sessions and resumed from a checkpoint.
 
 Usage: dry_run.py URL TOKEN_FILE
 
@@ -31,6 +33,9 @@ GROUP_CAMPAIGN = "dryrun-shared"
 GROUP = "dryrun-group"
 # The third part: a campaign whose results are accepted only after the audit.
 AUDIT_CAMPAIGN = "dryrun-audit"
+# The fourth part: a shard too long for one session, resumed from a checkpoint.
+RESUME_CAMPAIGN = "dryrun-resume"
+CAMPAIGNS = (CAMPAIGN, GROUP_CAMPAIGN, AUDIT_CAMPAIGN, RESUME_CAMPAIGN)
 PLAN = hashlib.sha256(b"dryrun").hexdigest()
 MAX_JOURNAL = 4 * 1024 * 1024
 # Without a campaign name get_task serves any active campaign, also a real one.
@@ -125,12 +130,12 @@ def digest_for(shard):
     return canonical_digest({mask: [shard * 7 + mask + k for k in range(5)] for mask in (10, 9, 300)})
 
 
-def submission(lease, data, digest=None, complete=True):
+def submission(lease, data, digest=None, complete=True, assigned="231567890123"):
     body = {
         "lease_id": lease["lease_id"],
         "plan": PLAN,
         "complete": complete,
-        "assigned": "231567890123",
+        "assigned": assigned,
         "journal_gz_base64": base64.b64encode(data).decode(),
     }
     if digest is not None:
@@ -146,7 +151,7 @@ def cleanup(operator):
     """Removes whatever a run left behind; safe to call when nothing exists."""
     people = NICKNAMES + (GROUP,)
     steps = [("revoke_participant", {"nickname": nickname}) for nickname in people]
-    for campaign in (CAMPAIGN, GROUP_CAMPAIGN, AUDIT_CAMPAIGN):
+    for campaign in CAMPAIGNS:
         steps.append(("set_campaign_state", {"campaign": campaign, "state": "closed"}))
         steps.append(("delete_campaign", {"campaign": campaign}))
     steps += [("delete_participant", {"nickname": nickname}) for nickname in people]
@@ -262,7 +267,8 @@ def run(url, operator):
         if done.get("verdict") != verdict:
             check(False, "set_verdict %s for result %d" % (verdict, row["result_id"]))
     final = counts(operator)
-    expected = {"total": 16, "accepted": 15, "free": 1, "leased": 0, "pending": 0, "conflicting": 0}
+    expected = {"total": 16, "accepted": 15, "free": 1, "checkpointed": 0, "leased": 0,
+                "pending": 0, "conflicting": 0, "closed": 0}
     check(final == expected, "status after verdicts: 15 accepted, 1 free again")
 
     anonymous = urllib.request.Request(
@@ -291,8 +297,8 @@ def run_shared(url, operator):
     group = Client(url, added["token"])
 
     names = [tool["name"] for tool in group.rpc("tools/list")["tools"]]
-    expected = ["get_task", "heartbeat", "release", "submit_result", "status"]
-    check(names == expected, "shared: the token lists the five participant tools only")
+    expected = ["get_task", "heartbeat", "release", "get_checkpoint", "submit_result", "status"]
+    check(names == expected, "shared: the token lists the six participant tools only")
     for name in ("add_participant", "revoke_participant", "delete_participant", "create_campaign",
                  "set_campaign_state", "delete_campaign", "list_results", "get_result",
                  "set_verdict"):
@@ -382,6 +388,139 @@ def run_audit(operator, a, b):
     check(operator.tool("status", only)["shards"]["accepted"] == 1, "audit: the shard is accepted")
 
 
+def run_resume(url, operator, a, b):
+    """One shard computed in two sessions: a starts it, b resumes from a's checkpoint.
+    Of the 8 shards, those with number mod 4 == 1 are closed from the start."""
+    closed = [1, 5]
+    refused(
+        operator.tool(
+            "create_campaign",
+            {"name": RESUME_CAMPAIGN, "size": 17, "budget": 100, "shards": 8, "plan": PLAN,
+             "notebook": "owner/dryrun", "notebook_version": 1, "closed": [1, 8]},
+        ),
+        "invalid_closed", "resume: a closed shard number outside the campaign is refused",
+    )
+    created = operator.tool(
+        "create_campaign",
+        {
+            "name": RESUME_CAMPAIGN, "size": 17, "budget": 100, "shards": 8,
+            "plan": PLAN, "notebook": "owner/dryrun", "notebook_version": 1,
+            "lease_seconds": 14400, "duplicate_every": 0, "audit_required": True,
+            "closed": closed,
+        },
+    )
+    check((created.get("closed"), created.get("wanted_twice")) == (2, 0),
+          "resume: campaign with 8 shards, 2 closed from the start")
+    only = {"campaign": RESUME_CAMPAIGN}
+
+    def shards():
+        return operator.tool("status", only)["shards"]
+
+    now = shards()
+    check((now["closed"], now["free"], now["accepted"]) == (2, 6, 0),
+          "resume: status shows 2 closed from the start, 6 free, none accepted")
+    first = a.tool("get_task", only)
+    check("lease_id" in first and first.get("checkpoint") is None,
+          "resume: an untouched shard comes without a checkpoint")
+    check(first.get("expires_at", 0) - time.time() > 14000, "resume: the lease lasts 4 hours")
+    refused(a.tool("get_checkpoint", {"lease_id": first["lease_id"]}), "no_checkpoint",
+            "resume: nothing to download for an untouched shard")
+
+    early = b"\x1f\x8b" + os.urandom(MAX_JOURNAL - 2)
+    out, seconds = a.tool("submit_result", submission(first, early, complete=False, assigned="100"),
+                          timed=True)
+    check(out.get("checkpoint") is True and "result_id" not in out,
+          "resume: 4 MiB partial journal stored as a checkpoint (%.2f s)" % seconds)
+    now = shards()
+    check((now["leased"], now["pending"], now["checkpointed"]) == (1, 0, 0),
+          "resume: the lease is still held and nothing awaits a verdict")
+    listed = operator.tool("list_results", only)
+    check(listed.get("results") == [], "resume: a checkpoint is not among the results")
+
+    lower = submission(first, journal("older"), complete=False, assigned="99")
+    refused(a.tool("submit_result", lower), "checkpoint_behind",
+            "resume: a checkpoint with a lower assigned count is refused")
+    other = dict(submission(first, journal("other plan"), complete=False, assigned="999"),
+                 plan=hashlib.sha256(b"another plan").hexdigest())
+    refused(a.tool("submit_result", other), "plan_mismatch",
+            "resume: a checkpoint with another plan is refused")
+
+    late = b"\x1f\x8b" + os.urandom(MAX_JOURNAL - 2)
+    out, seconds = a.tool("submit_result", submission(first, late, complete=False, assigned="540"),
+                          timed=True)
+    check(out.get("sha256") == hashlib.sha256(late).hexdigest(),
+          "resume: a second 4 MiB checkpoint replaces the first (%.2f s)" % seconds)
+    check(a.tool("release", {"lease_id": first["lease_id"]}).get("released") is True,
+          "resume: a ends its session and releases the shard")
+    now = shards()
+    check((now["checkpointed"], now["free"], now["leased"], now["closed"]) == (1, 5, 0, 2),
+          "resume: status shows 1 checkpointed, 5 free, 2 closed")
+
+    second = b.tool("get_task", only)
+    told = second.get("checkpoint") or {}
+    check(second.get("shard") == first["shard"],
+          "resume: the started shard is handed out before the untouched one")
+    check((told.get("sha256"), told.get("assigned"), told.get("bytes"))
+          == (hashlib.sha256(late).hexdigest(), "540", len(late)),
+          "resume: get_task tells the hash, size and count of the checkpoint")
+    got, seconds = b.tool("get_checkpoint", {"lease_id": second["lease_id"]}, timed=True)
+    intact = (base64.b64decode(got.get("journal_gz_base64", "")) == late
+              and got.get("sha256") == told.get("sha256"))
+    check(intact, "resume: the 4 MiB checkpoint is downloaded intact (%.2f s)" % seconds)
+    refused(a.tool("get_checkpoint", {"lease_id": second["lease_id"]}), "not_your_lease",
+            "resume: another participant's lease gives no checkpoint")
+    refused(a.tool("get_checkpoint", {"lease_id": first["lease_id"]}), "lease_not_held",
+            "resume: a released lease gives no checkpoint")
+
+    smaller = submission(second, journal("behind"), complete=False, assigned="539")
+    refused(b.tool("submit_result", smaller), "checkpoint_behind",
+            "resume: the second runner's smaller checkpoint is refused")
+    larger = journal("second session")
+    out = b.tool("submit_result", submission(second, larger, complete=False, assigned="840"))
+    check(out.get("checkpoint") is True, "resume: the second runner stores a larger checkpoint")
+    got = b.tool("get_checkpoint", {"lease_id": second["lease_id"]})
+    check((got.get("sha256"), got.get("assigned")) == (hashlib.sha256(larger).hexdigest(), "840"),
+          "resume: the larger checkpoint replaced the 4 MiB one")
+
+    done = b.tool("submit_result", submission(second, journal("finished"), digest_for(0)))
+    check(done.get("verdict") == "pending", "resume: the complete journal is a pending result")
+    refused(b.tool("get_checkpoint", {"lease_id": second["lease_id"]}), "lease_not_held",
+            "resume: a submitted lease gives no checkpoint")
+    now = shards()
+    check((now["pending"], now["checkpointed"], now["free"], now["closed"]) == (1, 0, 5, 2),
+          "resume: status shows 1 pending, no checkpoint left")
+
+    # Everything that can still be handed out: never a closed shard.
+    handed = [first["shard"]]
+    for who in (a, b, a, b, a, b):
+        task = who.tool("get_task", only)
+        if "lease_id" in task:
+            handed.append(task["shard"])
+    refused(a.tool("get_task", only), "nothing_to_do", "resume: nothing is left to hand out")
+    check(sorted(handed) == [0, 2, 3, 4, 6, 7],
+          "resume: all 6 open shards were handed out, the closed ones never")
+    listed = operator.tool("list_results", only)["results"]
+    check(len(listed) == 1 and listed[0]["complete"] == 1 and listed[0]["sha256"] == done["sha256"],
+          "resume: only the complete journal is among the results")
+    accepted = operator.tool(
+        "set_verdict",
+        {"result_id": done["result_id"], "verdict": "accepted", "audited_sha256": done["sha256"]},
+    )
+    check(accepted.get("verdict") == "accepted", "resume: accepted with its audited hash")
+    size = operator.tool("status", only).get("database_bytes")
+    check(isinstance(size, int) and size > 0,
+          "resume: the operator sees the database size (%.1f MB)" % ((size or 0) / 1e6))
+    anonymous = urllib.request.Request(
+        service_root(url) + "/status", headers={"User-Agent": "m2-dry-run/1"}
+    )
+    with urllib.request.urlopen(anonymous, timeout=30) as response:
+        public = json.loads(response.read())
+    check(all("checkpointed" in item["shards"] and "closed" in item["shards"]
+              for item in public["campaigns"]),
+          "resume: public status carries the checkpointed and closed counts (%d campaigns listed)"
+          % len(public["campaigns"]))
+
+
 def rate_limit(operator):
     for _ in range(70):
         status, _, _ = operator.post({"jsonrpc": "2.0", "id": 1, "method": "ping"})
@@ -403,6 +542,7 @@ def main():
         a, b = run(url, operator)
         run_shared(url, operator)
         run_audit(operator, a, b)
+        run_resume(url, operator, a, b)
     except Exception as error:
         failed = True
         print("STOPPED: %r" % (error,))
@@ -410,7 +550,7 @@ def main():
         cleanup(operator)
         gone = all(
             operator.tool("status", {"campaign": campaign}).get("error") == "unknown_campaign"
-            for campaign in (CAMPAIGN, GROUP_CAMPAIGN, AUDIT_CAMPAIGN)
+            for campaign in CAMPAIGNS
         )
         print(("ok    " if gone else "FAIL  ") + "cleanup: the dry-run campaigns are gone")
     limited = rate_limit(operator)

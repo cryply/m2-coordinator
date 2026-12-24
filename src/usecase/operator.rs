@@ -2,7 +2,7 @@
 
 use super::Outcome;
 use crate::db::Db;
-use crate::{campaign, lease, participant, result, shard, token};
+use crate::{campaign, checkpoint, lease, participant, result, shard, token};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::{Error, Result};
@@ -25,7 +25,8 @@ pub fn add_participant(db: &impl Db, arguments: Value, now: i64) -> Result<Outco
     })))
 }
 
-/// Creates a campaign with its shard rows; some shards are wanted twice.
+/// Creates a campaign with its shard rows; some shards are wanted twice, and those
+/// listed as closed are complete from the start.
 pub fn create_campaign(db: &impl Db, arguments: Value, now: i64) -> Result<Outcome> {
     let Ok(new) = serde_json::from_value::<campaign::New>(arguments) else {
         return Ok(Err("invalid_arguments"));
@@ -37,7 +38,7 @@ pub fn create_campaign(db: &impl Db, arguments: Value, now: i64) -> Result<Outco
         return Ok(Err("campaign_exists"));
     }
     let mut failed = None;
-    let twice = shard::duplicates(new.shards, new.duplicate_every, || {
+    let mut twice = shard::duplicates(new.shards, new.duplicate_every, || {
         let mut bytes = [0u8; 4];
         if let Err(e) = getrandom::getrandom(&mut bytes) {
             failed = Some(e);
@@ -47,10 +48,12 @@ pub fn create_campaign(db: &impl Db, arguments: Value, now: i64) -> Result<Outco
     if let Some(e) = failed {
         return Err(Error::RustError(e.to_string()));
     }
+    twice.retain(|shard| !new.closed.contains(shard));
     let id = campaign::insert(db, &new, now)?;
-    shard::create(db, id, new.shards, &twice)?;
+    shard::create(db, id, new.shards, &twice, &new.closed)?;
     Ok(Ok(json!({
-        "campaign": new.name, "shards": new.shards, "wanted_twice": twice.len()
+        "campaign": new.name, "shards": new.shards, "wanted_twice": twice.len(),
+        "closed": new.closed.len(),
     })))
 }
 
@@ -161,7 +164,7 @@ pub fn set_verdict(db: &impl Db, arguments: Value) -> Result<Outcome> {
     ))
 }
 
-/// Deletes a closed campaign with its shards, leases, results and journals.
+/// Deletes a closed campaign with its shards, leases, results, checkpoints and journals.
 pub fn delete_campaign(db: &impl Db, arguments: Value) -> Result<Outcome> {
     #[derive(Deserialize)]
     struct Args {
@@ -177,6 +180,7 @@ pub fn delete_campaign(db: &impl Db, arguments: Value) -> Result<Outcome> {
         return Ok(Err("campaign_not_closed"));
     }
     result::delete_all(db, found.id)?;
+    checkpoint::delete_all(db, found.id)?;
     lease::delete_all(db, found.id)?;
     shard::delete_all(db, found.id)?;
     campaign::delete(db, found.id)?;

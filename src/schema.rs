@@ -65,7 +65,7 @@ pub const TABLES: [&str; 6] = [
     )",
 ];
 
-const MIGRATIONS: [&str; 8] = [
+const MIGRATIONS: [&str; 12] = [
     // What the participant says the journal sums to; duplicates are compared by it.
     "ALTER TABLE result ADD COLUMN digest TEXT NOT NULL DEFAULT ''",
     // It holds the plan id printed by the campaign code, not a file hash.
@@ -82,6 +82,29 @@ const MIGRATIONS: [&str; 8] = [
     // Results of such a campaign are accepted only by the operator, after the campaign
     // code's own audit; equal digests alone accept nothing.
     "ALTER TABLE campaign ADD COLUMN audit_required INTEGER NOT NULL DEFAULT 0",
+    // A shard that does not fit into one session is resumed from its latest partial
+    // journal. A row becomes the one to resume from only once `ready` is set, after
+    // all its pieces are stored; older rows of the shard are deleted after that.
+    "CREATE TABLE checkpoint (
+        id INTEGER PRIMARY KEY,
+        campaign_id INTEGER NOT NULL,
+        shard INTEGER NOT NULL,
+        lease_id INTEGER NOT NULL,
+        received_at INTEGER NOT NULL,
+        bytes INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        assigned TEXT NOT NULL,
+        ready INTEGER NOT NULL DEFAULT 0
+    )",
+    "CREATE INDEX checkpoint_by_shard ON checkpoint (campaign_id, shard)",
+    "CREATE TABLE checkpoint_chunk (
+        checkpoint_id INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (checkpoint_id, seq)
+    )",
+    // A shard that was complete before the campaign came here: never handed out.
+    "ALTER TABLE shard ADD COLUMN closed INTEGER NOT NULL DEFAULT 0",
 ];
 
 /// Brings the database to the current layout; safe to run on every start.

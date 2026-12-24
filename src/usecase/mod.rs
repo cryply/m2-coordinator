@@ -46,6 +46,7 @@ pub fn call(
         (Some((id, shared)), "get_task") => agent::get_task(db, id, shared, arguments, now)?,
         (Some((id, _)), "heartbeat") => agent::heartbeat(db, id, arguments, now)?,
         (Some((id, _)), "release") => agent::release(db, id, arguments, now)?,
+        (Some((id, _)), "get_checkpoint") => agent::get_checkpoint(db, id, arguments, now)?,
         (Some((id, shared)), "submit_result") => {
             agent::submit_result(db, id, shared, arguments, now)?
         }

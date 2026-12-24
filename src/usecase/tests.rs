@@ -168,7 +168,8 @@ fn status_counts_shards_and_shows_only_own_leases() {
     assert_eq!(
         mine["shards"],
         json!({
-            "total": 4, "free": 2, "leased": 2, "pending": 0, "accepted": 0, "conflicting": 0
+            "total": 4, "free": 2, "checkpointed": 0, "leased": 2, "pending": 0,
+            "accepted": 0, "conflicting": 0, "closed": 0
         })
     );
     assert_eq!(mine["active_participants"], 2);
@@ -342,18 +343,386 @@ fn different_digests_are_flagged_and_settled_by_the_operator() {
     assert_eq!(take(&db, 1, T0 + 1), Err("nothing_to_do"));
 }
 
+/// Sends a partial journal that has reached `assigned`.
+fn checkpoint(
+    db: &Memory,
+    who: i64,
+    lease: &Value,
+    journal: &str,
+    assigned: &str,
+    now: i64,
+) -> super::Outcome {
+    let args = json!({
+        "lease_id": lease["lease_id"], "plan": "0".repeat(64), "complete": false,
+        "assigned": assigned, "journal_gz_base64": journal,
+    });
+    agent::submit_result(db, who, false, args, now).unwrap()
+}
+
+fn rows(db: &Memory, table: &str) -> u32 {
+    #[derive(serde::Deserialize)]
+    struct Count {
+        n: u32,
+    }
+    let row: Option<Count> = db
+        .first(&format!("SELECT count(*) AS n FROM {table}"), vec![])
+        .unwrap();
+    row.unwrap().n
+}
+
+fn release(db: &Memory, who: i64, lease: &Value, now: i64) {
+    agent::release(db, who, json!({"lease_id": lease["lease_id"]}), now)
+        .unwrap()
+        .unwrap();
+}
+
 #[test]
-fn incomplete_result_returns_the_shard_to_others() {
+fn a_partial_journal_is_a_checkpoint_and_not_a_result() {
     let db = setup(1, 0);
     let lease = take(&db, 1, T0).unwrap();
-    let out = submit(&db, 1, &lease, &gz(5, 10), "", false).unwrap();
-    let accept = operator::set_verdict(
-        &db,
-        json!({"result_id": out["result_id"], "verdict": "accepted"}),
+    assert_eq!(lease["checkpoint"], Value::Null);
+    let journal = gz(5, 2 * 1024 * 1024 + 7);
+    let out = checkpoint(&db, 1, &lease, &journal, "100", T0 + 1).unwrap();
+    assert_eq!(out["checkpoint"], true);
+    assert_eq!(out["bytes"], 2 * 1024 * 1024 + 7);
+    // The lease is still held, nothing went to the results, nothing awaits a verdict.
+    assert_eq!(
+        counts(&db),
+        json!({"total": 1, "free": 0, "checkpointed": 0, "leased": 1, "pending": 0,
+               "accepted": 0, "conflicting": 0, "closed": 0})
     );
-    assert_eq!(accept.unwrap(), Err("result_incomplete"));
-    assert_eq!(take(&db, 1, T0 + 1), Err("nothing_to_do"));
-    assert_eq!(shard_of(take(&db, 2, T0 + 1)), 0);
+    assert_eq!(rows(&db, "result"), 0);
+    let listed = operator::list_results(&db, json!({"campaign": "c"}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed["results"], json!([]));
+    // The same lease may send further checkpoints; one is kept per shard.
+    checkpoint(&db, 1, &lease, &gz(6, 10), "250", T0 + 2).unwrap();
+    assert_eq!(rows(&db, "checkpoint"), 1);
+    assert_eq!(rows(&db, "checkpoint_chunk"), 1);
+    release(&db, 1, &lease, T0 + 3);
+    assert_eq!(counts(&db)["checkpointed"], 1);
+    assert_eq!(counts(&db)["free"], 0);
+}
+
+#[test]
+fn a_checkpoint_with_another_plan_or_a_lower_count_is_refused() {
+    let db = setup(1, 0);
+    let lease = take(&db, 1, T0).unwrap();
+    let first = gz(5, 10);
+    checkpoint(&db, 1, &lease, &first, "231567890123456789012", T0).unwrap();
+    assert_eq!(
+        checkpoint(&db, 1, &lease, &gz(6, 10), "231567890123456789011", T0),
+        Err("checkpoint_behind")
+    );
+    assert_eq!(
+        checkpoint(&db, 1, &lease, &gz(6, 10), "99", T0),
+        Err("checkpoint_behind")
+    );
+    let other_plan = json!({
+        "lease_id": lease["lease_id"], "plan": "1".repeat(64), "complete": false,
+        "assigned": "999999999999999999999999", "journal_gz_base64": gz(6, 10),
+    });
+    assert_eq!(
+        agent::submit_result(&db, 1, false, other_plan, T0).unwrap(),
+        Err("plan_mismatch")
+    );
+    // Every refusal left the stored one in place.
+    let got = agent::get_checkpoint(&db, 1, json!({"lease_id": lease["lease_id"]}), T0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got["journal_gz_base64"], first);
+    assert_eq!(got["assigned"], "231567890123456789012");
+    // An equal count is not lower.
+    checkpoint(&db, 1, &lease, &gz(7, 10), "231567890123456789012", T0).unwrap();
+}
+
+#[test]
+fn the_next_runner_is_given_the_checkpoint_and_its_hash() {
+    let db = setup(1, 0);
+    let first = take(&db, 1, T0).unwrap();
+    let journal = gz(5, 3 * 1024 * 1024);
+    let stored = checkpoint(&db, 1, &first, &journal, "540", T0 + 1).unwrap();
+    release(&db, 1, &first, T0 + 2);
+
+    let next = take(&db, 2, T0 + 3).unwrap();
+    assert_eq!(next["shard"], first["shard"]);
+    assert_eq!(
+        next["checkpoint"],
+        json!({"sha256": stored["sha256"], "bytes": 3 * 1024 * 1024, "assigned": "540",
+               "received_at": T0 + 1})
+    );
+    let ask = |who: i64, lease: &Value| {
+        agent::get_checkpoint(&db, who, json!({"lease_id": lease["lease_id"]}), T0 + 3).unwrap()
+    };
+    let got = ask(2, &next).unwrap();
+    assert_eq!(got["journal_gz_base64"], journal);
+    assert_eq!(got["sha256"], stored["sha256"]);
+    assert_eq!(got["sha256"], token::sha256_hex(decode(&journal)));
+    // Only the holder of a live lease on the shard may download it.
+    assert_eq!(ask(1, &next), Err("not_your_lease"));
+    assert_eq!(ask(1, &first), Err("lease_not_held"));
+    // The same participant may also continue its own shard in a later session.
+    release(&db, 2, &next, T0 + 4);
+    assert_eq!(
+        take(&db, 1, T0 + 5).unwrap()["checkpoint"]["assigned"],
+        "540"
+    );
+}
+
+fn decode(base64: &str) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(base64)
+        .unwrap()
+}
+
+#[test]
+fn a_fresh_shard_has_no_checkpoint_to_download() {
+    let db = setup(1, 0);
+    let lease = take(&db, 1, T0).unwrap();
+    let got = agent::get_checkpoint(&db, 1, json!({"lease_id": lease["lease_id"]}), T0);
+    assert_eq!(got.unwrap(), Err("no_checkpoint"));
+}
+
+#[test]
+fn a_started_shard_without_a_runner_goes_before_untouched_ones() {
+    // The order among equals is random, so one lucky draw proves nothing: repeat.
+    for round in 0..8 {
+        let db = setup(16, 0);
+        let started = take(&db, 1, T0).unwrap();
+        let busy = take(&db, 1, T0).unwrap();
+        checkpoint(&db, 1, &started, &gz(5, 10), "1", T0).unwrap();
+        checkpoint(&db, 1, &busy, &gz(5, 10), "1", T0).unwrap();
+        release(&db, 1, &started, T0 + 1);
+        // "busy" has a checkpoint too, but its runner is alive: it is not handed out.
+        let next = take(&db, 2, T0 + 2).unwrap();
+        assert_eq!(next["shard"], started["shard"], "round {round}");
+        assert_eq!(next["checkpoint"]["assigned"], "1");
+        let after = take(&db, 2, T0 + 2).unwrap();
+        assert_ne!(after["shard"], busy["shard"]);
+        assert_eq!(after["checkpoint"], Value::Null);
+    }
+}
+
+#[test]
+fn an_expired_lease_may_still_send_a_checkpoint_but_not_an_older_one() {
+    let db = setup(1, 0);
+    let slow = take(&db, 1, T0).unwrap();
+    checkpoint(&db, 1, &slow, &gz(1, 10), "100", T0 + 1).unwrap();
+    // The lease runs out (100 s) and another runner continues from 100 to 300.
+    let next = take(&db, 2, T0 + 500).unwrap();
+    assert_eq!(next["checkpoint"]["assigned"], "100");
+    checkpoint(&db, 2, &next, &gz(2, 10), "300", T0 + 501).unwrap();
+    assert_eq!(
+        checkpoint(&db, 1, &slow, &gz(3, 10), "200", T0 + 502),
+        Err("checkpoint_behind")
+    );
+    checkpoint(&db, 1, &slow, &gz(4, 10), "400", T0 + 503).unwrap();
+    let got = agent::get_checkpoint(&db, 2, json!({"lease_id": next["lease_id"]}), T0 + 504)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got["assigned"], "400");
+    // A released lease is closed for checkpoints as it is for results.
+    release(&db, 2, &next, T0 + 505);
+    assert_eq!(
+        checkpoint(&db, 2, &next, &gz(5, 10), "500", T0 + 506),
+        Err("lease_closed")
+    );
+}
+
+#[test]
+fn only_a_complete_journal_becomes_a_result_and_it_ends_the_checkpoint() {
+    let db = setup_audited(1, 0);
+    let first = take(&db, 1, T0).unwrap();
+    checkpoint(&db, 1, &first, &gz(1, 10), "540", T0 + 1).unwrap();
+    release(&db, 1, &first, T0 + 2);
+    let last = take(&db, 2, T0 + 3).unwrap();
+    checkpoint(&db, 2, &last, &gz(2, 10), "990", T0 + 4).unwrap();
+    assert_eq!(rows(&db, "result"), 0);
+    let done = submit(&db, 2, &last, &gz(3, 10), "s", true).unwrap();
+    assert_eq!(done["verdict"], "pending");
+    assert_eq!(rows(&db, "checkpoint"), 0);
+    assert_eq!(rows(&db, "checkpoint_chunk"), 0);
+    let listed = operator::list_results(&db, json!({"campaign": "c", "verdict": "pending"}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(listed["results"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["results"][0]["complete"], 1);
+    assert_eq!(counts(&db)["pending"], 1);
+    assert_eq!(counts(&db)["checkpointed"], 0);
+    // The audit flow is unchanged: the hash of the audited journal accepts it.
+    operator::set_verdict(
+        &db,
+        json!({"result_id": done["result_id"], "verdict": "accepted",
+               "audited_sha256": done["sha256"]}),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(counts(&db)["accepted"], 1);
+}
+
+#[test]
+fn a_rejected_result_sends_the_shard_back_to_the_start() {
+    let db = setup(1, 0);
+    let lease = take(&db, 1, T0).unwrap();
+    checkpoint(&db, 1, &lease, &gz(1, 10), "540", T0 + 1).unwrap();
+    let done = submit(&db, 1, &lease, &gz(3, 10), "s", true).unwrap();
+    operator::set_verdict(
+        &db,
+        json!({"result_id": done["result_id"], "verdict": "rejected"}),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(counts(&db)["free"], 1);
+    assert_eq!(take(&db, 2, T0 + 2).unwrap()["checkpoint"], Value::Null);
+}
+
+/// The (17,1) layout in small: every shard with number mod 4 == 1 is closed.
+fn setup_partly_closed(shards: u32) -> Memory {
+    let db = setup(1, 0);
+    add_group(&db);
+    let closed: Vec<u32> = (0..shards).filter(|shard| shard % 4 == 1).collect();
+    let created = operator::create_campaign(
+        &db,
+        json!({
+            "name": "p", "size": 17, "budget": 151, "shards": shards,
+            "plan": "0".repeat(64), "notebook": "owner/nb", "notebook_version": 1,
+            "lease_seconds": 14400, "duplicate_every": 0, "audit_required": true,
+            "closed": closed,
+        }),
+        T0,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(created["closed"], closed.len());
+    db
+}
+
+#[test]
+fn shards_closed_from_the_start_are_never_handed_out() {
+    let db = setup_partly_closed(16);
+    let ask = || {
+        status(&db, Caller::Operator, json!({"campaign": "p"}), T0)
+            .unwrap()
+            .unwrap()["shards"]
+            .clone()
+    };
+    assert_eq!(
+        ask(),
+        json!({"total": 16, "free": 12, "checkpointed": 0, "leased": 0, "pending": 0,
+               "accepted": 0, "conflicting": 0, "closed": 4})
+    );
+    let mut taken = Vec::new();
+    loop {
+        let args = json!({"campaign": "p", "runner": "r"});
+        match agent::get_task(&db, GROUP, true, args, T0).unwrap() {
+            Ok(task) => taken.push(task["shard"].as_u64().unwrap()),
+            Err(code) => break assert_eq!(code, "nothing_to_do"),
+        }
+    }
+    taken.sort_unstable();
+    assert_eq!(taken, [0, 2, 3, 4, 6, 7, 8, 10, 11, 12, 14, 15]);
+    assert_eq!(ask()["closed"], 4);
+    assert_eq!(ask()["leased"], 12);
+    // Closed shards are not counted as accepted through the audit flow.
+    assert_eq!(ask()["accepted"], 0);
+    let public = super::public_status(&db).unwrap();
+    assert_eq!(public["campaigns"][1]["shards"]["closed"], 4);
+}
+
+#[test]
+fn a_closed_list_must_name_existing_shards_once() {
+    let db = setup(1, 0);
+    let create = |closed: Value| {
+        operator::create_campaign(
+            &db,
+            json!({
+                "name": "q", "size": 17, "budget": 1, "shards": 8, "plan": "0".repeat(64),
+                "notebook": "owner/nb", "notebook_version": 1, "closed": closed,
+            }),
+            T0,
+        )
+        .unwrap()
+    };
+    assert_eq!(create(json!([8])), Err("invalid_closed"));
+    assert_eq!(create(json!([1, 1])), Err("invalid_closed"));
+    assert_eq!(create(json!([-1])), Err("invalid_arguments"));
+    // A duplicated shard is never a closed one.
+    let created = operator::create_campaign(
+        &db,
+        json!({
+            "name": "q", "size": 17, "budget": 1, "shards": 8, "plan": "0".repeat(64),
+            "notebook": "owner/nb", "notebook_version": 1, "duplicate_every": 1,
+            "closed": [1, 5],
+        }),
+        T0,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(created["wanted_twice"], 6);
+}
+
+#[test]
+fn a_four_hour_lease_covers_a_twelve_hour_session_with_heartbeats() {
+    let db = setup_partly_closed(4);
+    let lease = agent::get_task(&db, GROUP, true, json!({"campaign": "p"}), T0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease["expires_at"], T0 + 14400);
+    let beat = |at: i64| {
+        agent::heartbeat(&db, GROUP, json!({"lease_id": lease["lease_id"]}), T0 + at).unwrap()
+    };
+    // One heartbeat an hour through a 10.5 h session keeps the lease alive.
+    for hour in 1..=10 {
+        let expires = beat(hour * 3600).unwrap()["expires_at"].as_i64().unwrap();
+        assert_eq!(expires, T0 + (hour * 3600 + 14400).min(43200));
+    }
+    assert_eq!(beat(37800).unwrap()["expires_at"], T0 + 43200);
+    // Nothing extends it past 12 hours, the longest session Kaggle allows.
+    assert_eq!(beat(43201), Err("lease_not_held"));
+    // Without heartbeats the shard is free again after four hours, not before.
+    let db = setup_partly_closed(2);
+    let take = |who: i64, at: i64| {
+        agent::get_task(&db, who, false, json!({"campaign": "p"}), T0 + at).unwrap()
+    };
+    assert_eq!(take(1, 0).unwrap()["shard"], 0);
+    assert_eq!(take(2, 14400), Err("nothing_to_do"));
+    assert_eq!(take(2, 14401).unwrap()["shard"], 0);
+}
+
+#[test]
+fn runs_behind_a_shared_token_hand_a_shard_over_by_checkpoint() {
+    let db = setup(1, 0);
+    add_group(&db);
+    let first = run_takes(&db, "run-1");
+    let args = json!({
+        "lease_id": first["lease_id"], "plan": "0".repeat(64), "complete": false,
+        "assigned": "540", "journal_gz_base64": gz(1, 10),
+    });
+    agent::submit_result(&db, GROUP, true, args, T0 + 1)
+        .unwrap()
+        .unwrap();
+    agent::release(&db, GROUP, json!({"lease_id": first["lease_id"]}), T0 + 2)
+        .unwrap()
+        .unwrap();
+    let second = run_takes(&db, "run-2");
+    assert_eq!(second["shard"], first["shard"]);
+    assert_eq!(second["checkpoint"]["assigned"], "540");
+    let got = super::call(
+        &db,
+        Caller::Shared(GROUP),
+        "get_checkpoint",
+        json!({"lease_id": second["lease_id"]}),
+        T0 + 3,
+    )
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(got["journal_gz_base64"], gz(1, 10));
+    // The operator has no such tool: it reads journals through get_result only.
+    let as_operator = super::call(&db, Caller::Operator, "get_checkpoint", json!({}), T0);
+    assert_eq!(as_operator.unwrap(), None);
 }
 
 #[test]
@@ -383,6 +752,9 @@ fn cleanup_removes_a_closed_campaign_and_then_its_participants() {
     let db = setup(2, 0);
     let lease = take(&db, 1, T0).unwrap();
     submit(&db, 1, &lease, &gz(2, 10), "s", true).unwrap();
+    let started = take(&db, 2, T0).unwrap();
+    checkpoint(&db, 2, &started, &gz(3, 10), "5", T0).unwrap();
+    assert_eq!(rows(&db, "checkpoint_chunk"), 1);
     let campaign = |tool: fn(&Memory, Value) -> worker::Result<super::Outcome>| {
         tool(&db, json!({"campaign": "c"})).unwrap()
     };
@@ -412,7 +784,15 @@ fn cleanup_removes_a_closed_campaign_and_then_its_participants() {
     struct Count {
         n: u32,
     }
-    for table in ["campaign", "shard", "lease", "result", "result_chunk"] {
+    for table in [
+        "campaign",
+        "shard",
+        "lease",
+        "result",
+        "result_chunk",
+        "checkpoint",
+        "checkpoint_chunk",
+    ] {
         let left: Option<Count> = db
             .first(&format!("SELECT count(*) AS n FROM {table}"), vec![])
             .unwrap();
@@ -752,7 +1132,7 @@ fn rejecting_needs_no_audit_and_ordinary_campaigns_are_unchanged() {
 }
 
 #[test]
-fn public_status_gained_no_fields() {
+fn public_status_shows_counts_only() {
     let db = setup_audited(1, 0);
     let public = super::public_status(&db).unwrap();
     let mut keys: Vec<&String> = public["campaigns"][0].as_object().unwrap().keys().collect();
@@ -768,6 +1148,8 @@ fn public_status_gained_no_fields() {
         counts,
         [
             "accepted",
+            "checkpointed",
+            "closed",
             "conflicting",
             "free",
             "leased",

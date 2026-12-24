@@ -26,7 +26,8 @@ pub fn list(caller: Caller) -> Vec<Value> {
         Caller::Participant(_) | Caller::Shared(_) => vec![
             tool(
                 "get_task",
-                "Take a shard of an active campaign. Returns everything needed to run it.",
+                "Take a shard of an active campaign. Returns everything needed to run it; \
+                 \"checkpoint\" is set if the shard was started before and must be resumed.",
                 json!({
                     "campaign": {"type": "string", "description": "Optional campaign name."},
                     "runner": {
@@ -49,8 +50,16 @@ pub fn list(caller: Caller) -> Vec<Value> {
                 &["lease_id"],
             ),
             tool(
+                "get_checkpoint",
+                "Download the partial journal a held shard resumes from, as base64, with its hash.",
+                lease_id(),
+                &["lease_id"],
+            ),
+            tool(
                 "submit_result",
-                "Hand in the gzip journal of a shard as base64. Late results are welcome.",
+                "Hand in the gzip journal of a shard as base64. With complete false it is \
+                 stored as the shard's checkpoint and the lease stays yours; with complete \
+                 true it is the result. Late results are welcome.",
                 json!({
                     "lease_id": {"type": "integer"}, "plan": {"type": "string"},
                     "complete": {"type": "boolean"},
@@ -97,6 +106,10 @@ pub fn list(caller: Caller) -> Vec<Value> {
                     "audit_required": {
                         "type": "boolean",
                         "description": "Accept results only after the campaign code's audit."
+                    },
+                    "closed": {
+                        "type": "array", "items": {"type": "integer"},
+                        "description": "Shard numbers that are complete from the start and are never handed out."
                     },
                 }),
                 &[
@@ -147,7 +160,7 @@ pub fn list(caller: Caller) -> Vec<Value> {
             ),
             tool(
                 "delete_campaign",
-                "Delete a closed campaign with its shards, leases, results and journals.",
+                "Delete a closed campaign with its shards, leases, results, checkpoints and journals.",
                 json!({"campaign": {"type": "string"}}),
                 &["campaign"],
             ),
@@ -181,6 +194,7 @@ mod tests {
                 "get_task",
                 "heartbeat",
                 "release",
+                "get_checkpoint",
                 "submit_result",
                 "status"
             ]
